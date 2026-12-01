@@ -3049,6 +3049,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
     add_opt(common_arg(
+        {"--check-moe-experts"}, "GGUF", "PACK",
+        "standalone check of an external expert manifest against a local GGUF model",
+        [](common_params &, const std::string &, const std::string &) {
+            throw std::invalid_argument("use --check-moe-experts GGUF PACK by itself");
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
         "paths may live anywhere, including on different drives; --ple is an alias for --shard",

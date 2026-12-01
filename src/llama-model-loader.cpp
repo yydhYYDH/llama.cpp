@@ -3,7 +3,9 @@
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-ext.h"
 #include "llama-hparams.h"
+#include "llama-moe-experts.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -930,6 +932,87 @@ std::string llama_model_loader::get_arch_name() const {
 
 enum llm_arch llama_model_loader::get_arch() const {
     return llm_kv.arch;
+}
+
+void llama_model_check_moe_experts(const char * model_path, const char * experts_path) {
+    if (!model_path || !*model_path) {
+        throw std::invalid_argument("missing model path for MoE expert pack check");
+    }
+    const llama_moe_experts experts(experts_path);
+    std::vector<std::string> splits;
+    llama_model_loader ml(nullptr, nullptr, nullptr, model_path, splits, nullptr,
+                          LLAMA_LOAD_MODE_NONE, false, true, false, nullptr, nullptr);
+    const auto arch = ml.get_arch();
+    if (arch != LLM_ARCH_QWEN3MOE && arch != LLM_ARCH_QWEN35MOE) {
+        throw std::runtime_error("MoE expert pack check requires Qwen3 MoE or Qwen3.5 MoE");
+    }
+    if (experts.model_arch() != ml.get_arch_name()) {
+        throw std::runtime_error("MoE expert pack architecture does not match the model");
+    }
+
+    uint32_t n_layer = 0, n_nextn = 0, n_embd = 0, n_expert = 0;
+    ml.get_key(LLM_KV_BLOCK_COUNT, n_layer);
+    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
+    ml.get_key(LLM_KV_EMBEDDING_LENGTH, n_embd);
+    ml.get_key(LLM_KV_EXPERT_COUNT, n_expert);
+    if (n_layer > LLAMA_MAX_LAYERS || n_nextn >= n_layer || n_embd == 0 || n_expert > LLAMA_MAX_EXPERTS ||
+            n_expert != (uint32_t) experts.expert_count() || experts.layer_count() != n_layer - n_nextn) {
+        throw std::runtime_error("MoE expert pack dimensions or layer count do not match the model");
+    }
+
+    std::array<uint32_t, LLAMA_MAX_LAYERS> top_k = {}, ffn = {}, expert_ffn = {};
+    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, top_k, n_layer);
+    ml.get_key_or_arr(LLM_KV_FEED_FORWARD_LENGTH, ffn, n_layer, false);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, expert_ffn, n_layer, false);
+    const uint32_t n_trunk = n_layer - n_nextn;
+    if (!std::all_of(top_k.begin(), top_k.begin() + n_trunk,
+                     [&](uint32_t value) { return value == (uint32_t) experts.expert_used_count(); })) {
+        throw std::runtime_error("MoE expert pack top-k does not match the model's decoder layers");
+    }
+    // The Qwen routed tensor loaders use the architecture's layer-zero widths.
+    const int64_t n_ff = expert_ffn[0] ? expert_ffn[0] : ffn[0] / top_k[0];
+    if (n_ff == 0) {
+        throw std::runtime_error("model has no routed expert feed-forward width");
+    }
+
+    const LLM_TN tn(arch);
+    size_t matched = 0;
+    for (uint32_t layer = 0; layer < n_trunk; ++layer) {
+        const auto router = tn(LLM_TENSOR_FFN_GATE_INP, "weight", layer).str();
+        ml.check_tensor_dims(router, {n_embd, n_expert}, true, false);
+
+        auto check = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+            const auto * entry = experts.find(name.c_str());
+            if (!entry || entry->shape != std::array<int64_t, 3>{ne0, ne1, n_expert}) {
+                throw std::runtime_error("missing MoE expert or mismatched shape: " + name);
+            }
+            const auto * resident = ml.check_tensor_dims(name, {ne0, ne1, n_expert}, false, false);
+            if (resident && resident->type != entry->type) {
+                throw std::runtime_error("MoE expert type disagrees with model tensor: " + name);
+            }
+            ++matched;
+        };
+
+        const auto gate = tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", layer).str();
+        const auto up = tn(LLM_TENSOR_FFN_UP_EXPS, "weight", layer).str();
+        const auto fused = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", layer).str();
+        if (arch == LLM_ARCH_QWEN35MOE && experts.find(fused.c_str())) {
+            if (ml.get_tensor_meta(gate.c_str()) || ml.get_tensor_meta(up.c_str())) {
+                throw std::runtime_error("model uses split gate/up experts: " + fused);
+            }
+            check(fused, n_embd, 2 * n_ff);
+        } else {
+            if (ml.get_tensor_meta(fused.c_str())) {
+                throw std::runtime_error("model uses fused gate/up experts: " + fused);
+            }
+            check(gate, n_embd, n_ff);
+            check(up, n_embd, n_ff);
+        }
+        check(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", layer).str(), n_ff, n_embd);
+    }
+    if (matched != experts.tensors().size()) {
+        throw std::runtime_error("MoE expert pack has unexpected routed tensors");
+    }
 }
 
 const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(const char * name) const {
