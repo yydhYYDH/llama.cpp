@@ -406,9 +406,10 @@ struct ggml_backend_hexagon_device_context {
     ggml_hexagon_device_config config;
     ggml_backend_dev_t         dev = nullptr;
 
-    ggml_backend_buffer_type buffer_type       = {};
-    ggml_backend_buffer_type host_buffer_type  = {};
-    ggml_backend_buffer_type fence_buffer_type = {};
+    ggml_backend_buffer_type buffer_type        = {};
+    ggml_backend_buffer_type host_buffer_type   = {};
+    ggml_backend_buffer_type fence_buffer_type  = {};
+    ggml_backend_buffer_type expert_buffer_type = {};
 
     std::unique_ptr<ggml_hexagon_session> sess;
 
@@ -871,6 +872,64 @@ static ggml_backend_buffer_i ggml_backend_hexagon_buffer_interface = {
     /* .cpy_tensor_n    = */ NULL,
 };
 
+static size_t ggml_hexagon_expert_bank_stride(const ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_NONE || tensor->view_src || tensor->ne[2] <= 0 || tensor->ne[3] != 1) {
+        return 0;
+    }
+    const size_t stride = htp_get_tiled_expert_sizes(tensor->type, tensor->ne[0], tensor->ne[1]).tiled;
+    if (!stride || (uint64_t) tensor->ne[2] > UINT32_MAX / stride || !ggml_is_contiguous(tensor)) {
+        return 0;
+    }
+    return stride;
+}
+
+static size_t ggml_hexagon_expert_buffer_stride(ggml_backend_buffer_t buffer, const ggml_tensor * tensor) {
+    const size_t stride = ggml_hexagon_expert_bank_stride(tensor);
+    if (!stride || !tensor->data || !buffer->size) {
+        return 0;
+    }
+    const uintptr_t base = (uintptr_t) ggml_backend_hexagon_buffer_get_base(buffer);
+    const uintptr_t addr = (uintptr_t) tensor->data;
+    const size_t capacity = ggml_backend_buffer_get_size(buffer);
+    if (addr % ggml_backend_buffer_get_alignment(buffer) != 0 || addr < base || addr - base > capacity ||
+            stride * (size_t) tensor->ne[2] > capacity - (addr - base)) {
+        return 0;
+    }
+    return stride;
+}
+
+static enum ggml_status ggml_hexagon_expert_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    if (!ggml_hexagon_expert_buffer_stride(buffer, tensor)) {
+        return GGML_STATUS_FAILED;
+    }
+    tensor->extra = (void *) (uintptr_t) (HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);
+    return GGML_STATUS_SUCCESS;
+}
+
+static bool ggml_hexagon_is_expert_buffer(const ggml_backend_buffer * buffer) {
+    return buffer && buffer->iface.init_tensor == ggml_hexagon_expert_buffer_init_tensor;
+}
+
+[[noreturn]] static void ggml_hexagon_expert_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {
+    GGML_ABORT("upload tiled slots with ggml_backend_hexagon_set_tiled_expert");
+}
+
+static void ggml_hexagon_expert_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+    sbuf->sess->flush_sync();
+    ggml_backend_hexagon_buffer_clear(buffer, value);
+}
+
+static const ggml_backend_buffer_i ggml_hexagon_expert_buffer_interface = [] {
+    auto iface = ggml_backend_hexagon_buffer_interface;
+    iface.init_tensor   = ggml_hexagon_expert_buffer_init_tensor;
+    iface.set_tensor    = ggml_hexagon_expert_buffer_set_tensor;
+    iface.set_tensor_2d = nullptr;
+    iface.set_tensor_n  = nullptr;
+    iface.clear         = ggml_hexagon_expert_buffer_clear;
+    return iface;
+}();
+
 // ** backend buffer type
 
 static void ggml_backend_hexagon_host_buffer_set_tensor(ggml_backend_buffer_t buffer,
@@ -961,6 +1020,11 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
     }
     try {
         ggml_hexagon_shared_buffer * sbuf = new ggml_hexagon_shared_buffer(sess, size, false);
+        if (buffer_type == &dev_ctx->expert_buffer_type) {
+            auto buffer = ggml_backend_buffer_init(buffer_type, ggml_hexagon_expert_buffer_interface, sbuf, size);
+            ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            return buffer;
+        }
         return ggml_backend_buffer_init(buffer_type, ggml_backend_hexagon_buffer_interface, sbuf, size);
     } catch (const std::exception & exc) {
         GGML_LOG_ERROR("ggml-hex: %s failed to allocate device buffer context: %s\n", dev_ctx->c_name(), exc.what());
@@ -1264,6 +1328,11 @@ static ggml_backend_buffer_type_i ggml_backend_hexagon_host_buffer_type_interfac
     /* .is_host             = */ ggml_backend_hexagon_host_buffer_type_is_host,
 };
 
+static size_t ggml_hexagon_expert_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor * tensor) {
+    const size_t stride = ggml_hexagon_expert_bank_stride(tensor);
+    return stride ? stride * (size_t) tensor->ne[2] : ggml_nbytes(tensor);
+}
+
 ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id, const ggml_hexagon_device_config & config, ggml_backend_dev_t dev)
     : dev_id(dev_id), config(config), dev(dev) {
     buffer_type.device  = dev;
@@ -1277,12 +1346,18 @@ ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev
     fence_buffer_type.device  = dev;
     fence_buffer_type.iface   = ggml_backend_hexagon_buffer_type_interface;
     fence_buffer_type.context = new ggml_backend_hexagon_buffer_type_context(config.name + "-FENCE", this);
+
+    expert_buffer_type.device  = dev;
+    expert_buffer_type.iface   = ggml_backend_hexagon_buffer_type_interface;
+    expert_buffer_type.iface.get_alloc_size = ggml_hexagon_expert_get_alloc_size;
+    expert_buffer_type.context = new ggml_backend_hexagon_buffer_type_context(config.name + "-EXPERT", this);
 }
 
 ggml_backend_hexagon_device_context::~ggml_backend_hexagon_device_context() {
     delete static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type.context);
     delete static_cast<ggml_backend_hexagon_buffer_type_context *>(host_buffer_type.context);
     delete static_cast<ggml_backend_hexagon_buffer_type_context *>(fence_buffer_type.context);
+    delete static_cast<ggml_backend_hexagon_buffer_type_context *>(expert_buffer_type.context);
 }
 
 static bool ggml_backend_buffer_is_hexagon(const struct ggml_backend_buffer * b) {
@@ -2960,6 +3035,9 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
     if (!ggml_backend_is_hexagon(backend_src) || !ggml_backend_is_hexagon(backend_dst)) {
         return false;
     }
+    if (ggml_hexagon_is_expert_buffer(src->buffer) || ggml_hexagon_is_expert_buffer(dst->buffer)) {
+        return false;
+    }
 
     dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~HTP_TENSOR_FUSEABLE);
 
@@ -3222,8 +3300,8 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
 }
 
 // IMPORTANT: supports_op runs before buffer allocation and before tensor data is populated.
-// Never check buffer usage, buffer properties, or repacking state (is_tiled) here.
-// Support must depend only on static tensor properties (shape, type, strides).
+// Ordinary tensors are checked by shape, type and strides. An allocated expert bank
+// can only be used as a whole by MUL_MAT_ID on its owning device.
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
@@ -3243,7 +3321,14 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
     } else {
         supp = ggml_backend_hexagon_buffer_type_get_alloc_size(&dev_ctx->buffer_type, op) <= sess->max_vmem;
         for (int i = 0; supp && i < GGML_MAX_SRC; i++) {
-            if (op->src[i] && ggml_backend_hexagon_buffer_type_get_alloc_size(&dev_ctx->buffer_type, op->src[i]) > sess->max_vmem) {
+            const auto * src = op->src[i];
+            if (!src) {
+                continue;
+            }
+            const auto * buffer = src->view_src ? src->view_src->buffer : src->buffer;
+            if (ggml_hexagon_is_expert_buffer(buffer)) {
+                supp = i == 0 && op->op == GGML_OP_MUL_MAT_ID && !src->view_src && buffer->buft == &dev_ctx->expert_buffer_type;
+            } else if (ggml_backend_hexagon_buffer_type_get_alloc_size(&dev_ctx->buffer_type, src) > sess->max_vmem) {
                 supp = false;
             }
         }
@@ -3259,7 +3344,8 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
 static bool ggml_backend_hexagon_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
 
-    bool supp = (buft == &dev_ctx->host_buffer_type) || (buft == &dev_ctx->buffer_type);
+    bool supp = (buft == &dev_ctx->host_buffer_type) || (buft == &dev_ctx->buffer_type) ||
+        (buft == &dev_ctx->expert_buffer_type);
 
     HEX_VERBOSE("ggml-hex: %s device-supports-buft %s %s\n", dev_ctx->c_name(), ggml_backend_buft_name(buft), supp ? "yes" : "no");
     return supp;
@@ -3498,6 +3584,45 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
     return opt_arch;
 }
 
+static ggml_backend_buffer_type_t ggml_backend_hexagon_expert_buft(ggml_backend_dev_t dev) {
+    if (!dev || dev->iface.get_buffer_type != ggml_backend_hexagon_device_get_buffer_type) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
+    return ctx->config.mdev_group.empty() ? &ctx->expert_buffer_type : nullptr;
+}
+
+static size_t ggml_backend_hexagon_expert_slot_size(const ggml_tensor * bank) {
+    if (!bank || !ggml_hexagon_is_expert_buffer(bank->buffer) || !ggml_hexagon_tensor_is_tiled(bank)) {
+        return 0;
+    }
+    return ggml_hexagon_expert_buffer_stride(bank->buffer, bank);
+}
+
+static bool ggml_backend_hexagon_set_tiled_expert(ggml_tensor * bank, int64_t slot, const void * data, size_t size) {
+    const size_t stride = ggml_backend_hexagon_expert_slot_size(bank);
+    if (!stride || !data || size != stride || slot < 0 || slot >= bank->ne[2]) {
+        return false;
+    }
+    auto * dst = (uint8_t *) bank->data + (size_t) slot * stride;
+    const uintptr_t dst_addr = (uintptr_t) dst;
+    const uintptr_t src_addr = (uintptr_t) data;
+    if (dst_addr >= src_addr ? dst_addr - src_addr < stride : src_addr - dst_addr < stride) {
+        return false;
+    }
+
+    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(bank->buffer->context);
+    if (!sbuf->mem->clones.empty()) {
+        return false;
+    }
+    sbuf->sess->flush_sync();
+    if (sbuf->sess->last_error > HTP_STATUS_OK) {
+        return false;
+    }
+    memcpy(dst, data, stride);
+    return true;
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
@@ -3511,6 +3636,15 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_pack_moe_expert") == 0) {
         return (void *) ggml_backend_hexagon_pack_moe_expert;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_expert_buft") == 0) {
+        return (void *) ggml_backend_hexagon_expert_buft;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_expert_slot_size") == 0) {
+        return (void *) ggml_backend_hexagon_expert_slot_size;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_set_tiled_expert") == 0) {
+        return (void *) ggml_backend_hexagon_set_tiled_expert;
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *) ggml_backend_hexagon_comm_free;

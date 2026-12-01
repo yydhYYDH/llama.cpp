@@ -459,3 +459,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
         LINK ggml-base Threads::Threads)
     target_include_directories(test-hexagon-expert-pack PRIVATE ../ggml/include ../ggml/src)
 endif()
+
+if (GGML_HEXAGON AND GGML_BACKEND_DL AND NOT LLAMA_USE_SYSTEM_GGML)
+    # Run manually with the matching Hexagon module and a connected HTP device.
+    llama_build(test-hexagon-expert-upload.cpp LINK ggml)
+endif()
