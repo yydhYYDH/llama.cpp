@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -166,6 +167,137 @@ static void test_shard_paths() {
     }
 }
 
+static constexpr const char * up_name = "blk.0.ffn_up_exps.weight";
+static constexpr size_t q3_tiled = 8192;
+static constexpr size_t q2_tiled = 5376;
+static constexpr size_t tiled_stride = q3_tiled + q2_tiled;
+
+static size_t query_tiled_size(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
+    GGML_ASSERT(!dst && !src);
+    if (ne0 == 256 && ne1 == 33) {
+        if (type == GGML_TYPE_Q3_K) {
+            return q3_tiled;
+        }
+        if (type == GGML_TYPE_Q2_K) {
+            return q2_tiled;
+        }
+    }
+    return 0;
+}
+
+struct tiled_fixture : fixture {
+    tiled_fixture() {
+        manifest["backend_layout"] = "hexagon-tiled-v1";
+        const size_t q3_raw = 33 * ggml_type_size(GGML_TYPE_Q3_K);
+        const size_t q2_raw = 33 * expert_bytes;
+        auto gate = manifest["entries"][0];
+        auto up = gate;
+        gate["quant_type"] = "Q3_K";
+        gate["shape"] = {256, 33, 3};
+        gate["bytes_per_expert"] = q3_raw;
+        gate["exact_byte_length"] = 3 * q3_raw;
+        gate["expert_stride"] = q3_raw + q2_raw;
+        up["tensor_family"] = "ffn_up_exps";
+        up["tensor_name"] = up_name;
+        up["shape"] = {256, 33, 3};
+        up["repacked_offset"] = q3_raw;
+        up["bytes_per_expert"] = q2_raw;
+        up["exact_byte_length"] = 3 * q2_raw;
+        up["expert_stride"] = q3_raw + q2_raw;
+        // File family order comes from raw offsets, independent of manifest array order.
+        manifest["entries"] = json::array({up, gate});
+
+        std::ofstream shard(dir / "layer_000.bin", std::ios::binary);
+        for (uint8_t position = 0; position < 3; ++position) {
+            const auto record = expected_record(position);
+            shard.write(reinterpret_cast<const char *>(record.data()), record.size());
+        }
+        shard.close();
+        GGML_ASSERT(shard.good());
+    }
+
+    static std::vector<uint8_t> expected_record(uint8_t position) {
+        std::vector<uint8_t> record(tiled_stride, 0x20 + position);
+        std::fill_n(record.begin(), q3_tiled, 0x10 + position);
+        return record;
+    }
+};
+
+static void expect_read_rejection(llama_moe_tiled_experts & reader, int32_t expert, const char * reason) {
+    std::vector<uint8_t> out = {0xff, 0x42};
+    const auto unchanged = out;
+    try {
+        reader.read_record(tensor_name, expert, out);
+    } catch (const std::exception & error) {
+        GGML_ASSERT(std::string(error.what()).find(reason) != std::string::npos);
+        GGML_ASSERT(out == unchanged);
+        return;
+    }
+    GGML_ABORT("invalid tiled expert read succeeded");
+}
+
+static void test_tiled_reader_geometry() {
+    tiled_fixture test;
+    llama_moe_tiled_experts reader(test.load(), query_tiled_size);
+    GGML_ASSERT(reader.tensor_span(tensor_name) == std::make_pair(size_t(0), q3_tiled));
+    GGML_ASSERT(reader.tensor_span(up_name) == std::make_pair(q3_tiled, q2_tiled));
+
+    std::vector<uint8_t> out;
+    reader.read_record(up_name, 1, out);
+    GGML_ASSERT(out == test.expected_record(1));
+    expect_read_rejection(reader, -1, "outside shard bounds");
+    expect_read_rejection(reader, 3, "outside shard bounds");
+
+    // Truncating a shard after its first successful read must not publish cached bytes.
+    fs::resize_file(test.dir / "layer_000.bin", 3 * tiled_stride - 1);
+    expect_read_rejection(reader, 1, "size changed after opening");
+    try {
+        llama_moe_tiled_experts truncated(test.load(), query_tiled_size);
+    } catch (const std::runtime_error & error) {
+        GGML_ASSERT(std::string(error.what()).find("invalid Hexagon tiled expert shard size") != std::string::npos);
+        return;
+    }
+    GGML_ABORT("invalid initial tiled expert shard size was accepted");
+}
+
+static void test_tiled_reader_checksum_order() {
+    tiled_fixture test;
+    test.manifest["expert_order"] = {{"orders", {{"0", {2, 0, 1}}}}};
+    auto & index = test.manifest["hexagon_conversion"]["expert_checksums"]["layer_000.bin"];
+    // CRC-32/IEEE of the complete tiled records in file position order.
+    index = {{"stride", tiled_stride}, {"crc32", {0x4c87f23bu, 0x8823aa4du, 0x1ebe4496u}}, {"materialized_experts", {0, 1}}};
+
+    {
+        llama_moe_tiled_experts reader(test.load(), query_tiled_size);
+        std::vector<uint8_t> out;
+        reader.read_record(tensor_name, 0, out);
+        GGML_ASSERT(out == test.expected_record(1));
+        reader.read_record(up_name, 2, out);
+        GGML_ASSERT(out == test.expected_record(0));
+        expect_read_rejection(reader, 1, "not materialized");
+    }
+
+    index["crc32"][1] = 0;
+    llama_moe_tiled_experts corrupt(test.load(), query_tiled_size);
+    expect_read_rejection(corrupt, 0, "CRC mismatch");
+}
+
+static void test_tiled_reader_index_stride() {
+    tiled_fixture test;
+    // The manifest is internally consistent with the file but not with the backend's tiled geometry.
+    test.set_shard_size(3 * (tiled_stride + 32));
+    test.manifest["hexagon_conversion"]["expert_checksums"]["layer_000.bin"] = {
+        {"stride", tiled_stride + 32}, {"crc32", {0, 0, 0}},
+    };
+    try {
+        llama_moe_tiled_experts wrong_stride(test.load(), query_tiled_size);
+    } catch (const std::runtime_error & error) {
+        GGML_ASSERT(std::string(error.what()).find("stride disagrees with checksum index") != std::string::npos);
+        return;
+    }
+    GGML_ABORT("inconsistent Hexagon tiled checksum index stride was accepted");
+}
+
 int main() {
     test_raw();
     test_tiled_raw_metadata_and_crc_index();
@@ -173,4 +305,7 @@ int main() {
     test_invalid_geometry();
     test_duplicate_json_key();
     test_shard_paths();
+    test_tiled_reader_geometry();
+    test_tiled_reader_checksum_order();
+    test_tiled_reader_index_stride();
 }
