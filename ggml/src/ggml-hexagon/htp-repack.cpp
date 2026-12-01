@@ -1604,6 +1604,48 @@ static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset
 
 // --- Top-level Repack / Unpack Dispatchers ---
 
+htp_tiled_expert_sizes htp_get_tiled_expert_sizes(enum ggml_type type, int64_t ne0, int64_t ne1) {
+    if ((type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q3_K) ||
+            ne0 <= 0 || ne0 > UINT32_MAX || ne0 % QK_K != 0 ||
+            ne1 <= 0 || ne1 > UINT32_MAX - 31) {
+        return {};
+    }
+
+    const size_t raw_row = ggml_row_size(type, ne0);
+    const size_t tiled_row = htp_tiled_row_size(type, ne0);
+    const size_t tiled_rows = hex_round_up(ne1, 32);
+    if ((size_t) ne1 > SIZE_MAX / raw_row || tiled_rows > SIZE_MAX / tiled_row) {
+        return {};
+    }
+
+    return { raw_row * (size_t) ne1, tiled_row * tiled_rows };
+}
+
+size_t htp_pack_tiled_expert(void * dst, size_t dst_size, const void * src, size_t src_size,
+                            enum ggml_type type, int64_t ne0, int64_t ne1) {
+    const auto sizes = htp_get_tiled_expert_sizes(type, ne0, ne1);
+    if (!dst || !src || !sizes.tiled || dst_size < sizes.tiled || src_size != sizes.raw) {
+        return 0;
+    }
+
+    const uintptr_t dst_addr = (uintptr_t) dst;
+    const uintptr_t src_addr = (uintptr_t) src;
+    const bool overlap = dst_addr >= src_addr ? dst_addr - src_addr < sizes.raw : src_addr - dst_addr < sizes.tiled;
+    const size_t src_alignment = type == GGML_TYPE_Q2_K ? alignof(block_q2_K) : alignof(block_q3_K);
+    if (overlap || src_addr % src_alignment != 0 || dst_addr % alignof(ggml_half) != 0) {
+        return 0;
+    }
+
+    ggml_tensor tensor = {};
+    tensor.type = type;
+    tensor.ne[0] = ne0;
+    tensor.ne[1] = ne1;
+    tensor.ne[2] = tensor.ne[3] = 1;
+    tensor.data = dst;
+    htp_repack_tensor_tiled(&tensor, src, sizes.raw);
+    return sizes.tiled;
+}
+
 void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t size) {
     switch (tensor->type) {
         case GGML_TYPE_Q1_0:
