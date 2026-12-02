@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-experts.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1477,6 +1478,10 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    std::unique_ptr<llama_moe_experts> moe_experts;
+    ggml_context_ptr moe_metadata;
+    std::unordered_set<const ggml_tensor *> external_experts;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1542,6 +1547,27 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    if (params.moe_experts_path && params.moe_experts_path[0]) {
+        if (params.vocab_only || params.load_mtp) {
+            throw std::runtime_error("external experts require a decoder model without vocab-only or MTP loading");
+        }
+        pimpl->moe_experts = std::make_unique<llama_moe_experts>(params.moe_experts_path);
+        if (pimpl->moe_experts->layout() != llama_moe_experts_layout::hexagon_tiled) {
+            throw std::runtime_error("external runtime requires hexagon-tiled-v1 experts");
+        }
+        for (const auto & [name, entry] : pimpl->moe_experts->tensors()) {
+            if (entry.type != GGML_TYPE_Q2_K && entry.type != GGML_TYPE_Q3_K) {
+                throw std::runtime_error("external runtime requires Q2_K or Q3_K experts: " + name);
+            }
+        }
+        pimpl->moe_metadata.reset(ggml_init({
+            ggml_tensor_overhead() * pimpl->moe_experts->tensors().size(), nullptr, true}));
+        if (!pimpl->moe_metadata) {
+            throw std::runtime_error("failed to create external expert metadata");
+        }
+        // The manifest owns the path data needed after model construction.
+        this->params.moe_experts_path = nullptr;
+    }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1563,6 +1589,9 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
+    if (pimpl->moe_experts) {
+        ml.check_moe_experts(*pimpl->moe_experts);
+    }
     const gguf_context * ctx = ml.metadata;
 
     // get metadata as string
@@ -1998,7 +2027,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(!pimpl->moe_experts, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2507,9 +2536,26 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+    ggml_tensor * t;
+    const auto * external = pimpl->moe_experts ? pimpl->moe_experts->find(tn.str().c_str()) : nullptr;
+    if (external && !(flags & TENSOR_SKIP)) {
+        if (ne.size() != external->shape.size() ||
+                !std::equal(ne.begin(), ne.end(), external->shape.begin())) {
+            throw std::runtime_error("external expert shape does not match architecture: " + tn.str());
+        }
+        if (ml.get_tensor_meta(tn.str().c_str())) {
+            ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list,
+                pimpl->dev_output.buft_list, buft_list_layer, tn, ne, flags | TENSOR_SKIP);
+        }
+        t = ggml_new_tensor_3d(pimpl->moe_metadata.get(), external->type,
+            external->shape[0], external->shape[1], external->shape[2]);
+        ggml_set_name(t, tn.str().c_str());
+        pimpl->external_experts.insert(t);
+    } else {
+        t = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn, ne, flags);
+    }
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
@@ -2602,6 +2648,14 @@ llama_split_mode llama_model::split_mode() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+const llama_moe_experts * llama_model::moe_experts() const {
+    return pimpl->moe_experts.get();
+}
+
+bool llama_model::is_external_expert(const ggml_tensor * tensor) const {
+    return pimpl->external_experts.count(tensor) != 0;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -3646,6 +3700,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.moe_experts_path            =*/ nullptr,
     };
 
     return result;

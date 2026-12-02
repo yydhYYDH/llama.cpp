@@ -27,6 +27,8 @@ enum llama_fver {
 
 const char * llama_file_version_name(llama_fver version);
 
+class llama_moe_experts;
+
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
@@ -221,6 +223,8 @@ struct llama_model_loader {
     std::string get_arch_name() const;
 
     enum llm_arch get_arch() const;
+
+    void check_moe_experts(const llama_moe_experts & experts);
 
     const llama_tensor_weight * get_weight(const char * name) const;
 
