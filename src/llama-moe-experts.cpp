@@ -1,4 +1,5 @@
 #include "llama-moe-experts.h"
+#include "llama-mmap.h"
 
 #include <nlohmann/json.hpp>
 
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -193,6 +195,26 @@ void validate_shard(std::vector<const llama_moe_experts_entry *> & group, int32_
     }
 }
 
+uint32_t crc32(const std::vector<uint8_t> & record) {
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> result = {};
+        for (uint32_t i = 0; i < result.size(); ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c >> 1) ^ (c & 1 ? 0xedb88320u : 0);
+            }
+            result[i] = c;
+        }
+        return result;
+    }();
+
+    uint32_t c = UINT32_MAX;
+    for (const uint8_t byte : record) {
+        c = (c >> 8) ^ table[(c ^ byte) & 0xff];
+    }
+    return ~c;
+}
+
 } // namespace
 
 llama_moe_experts::llama_moe_experts(const char * input_path) {
@@ -335,4 +357,102 @@ bool llama_moe_experts::packed_index_complete() const {
 const std::vector<int32_t> * llama_moe_experts::expert_order(int32_t layer) const {
     const auto it = orders.find(layer);
     return it == orders.end() ? nullptr : &it->second;
+}
+
+struct llama_moe_tiled_experts::impl {
+    struct tensor {
+        size_t shard_index;
+        size_t offset;
+        size_t size;
+    };
+
+    struct shard {
+        fs::path path;
+        std::unique_ptr<llama_file> file;
+        size_t stride = 0;
+        size_t size = 0;
+        std::vector<int32_t> order;
+        std::shared_ptr<const llama_moe_packed_shard> packed;
+    };
+
+    explicit impl(const llama_moe_experts & manifest, pack_fn pack) : n_expert(manifest.expert_count()) {
+        if (manifest.layout() != llama_moe_experts_layout::hexagon_tiled || !pack) {
+            throw std::invalid_argument("MoE tiled reader requires hexagon-tiled-v1 and a backend pack function");
+        }
+
+        std::map<fs::path, std::vector<const llama_moe_experts_entry *>> groups;
+        for (const auto & [name, entry] : manifest.tensors()) {
+            groups[entry.path].push_back(&entry);
+        }
+        for (auto & [path, group] : groups) {
+            std::sort(group.begin(), group.end(), [](const auto * a, const auto * b) { return a->offset < b->offset; });
+            const auto & first = *group.front();
+            shard record_shard;
+            record_shard.path = path;
+            record_shard.packed = first.packed;
+            if (const auto * order = manifest.expert_order(first.layer)) {
+                record_shard.order = *order;
+            }
+
+            for (const auto * entry : group) {
+                const size_t size = pack(nullptr, nullptr, entry->type, entry->shape[0], entry->shape[1]);
+                if (!size) {
+                    throw std::runtime_error("unsupported Hexagon expert type or shape: " + entry->tensor_name);
+                }
+                tensors.emplace(entry->tensor_name, tensor{shards.size(), record_shard.stride, size});
+                record_shard.stride = add_size(record_shard.stride, size);
+            }
+            if (record_shard.packed && record_shard.stride != record_shard.packed->stride) {
+                throw std::runtime_error("Hexagon expert stride disagrees with checksum index: " + path.string());
+            }
+            record_shard.size = multiply_size(record_shard.stride, n_expert);
+            record_shard.file = std::make_unique<llama_file>(path.u8string().c_str(), "rb");
+            if (record_shard.file->size() != record_shard.size) {
+                throw std::runtime_error("invalid Hexagon tiled expert shard size: " + path.string());
+            }
+            shards.push_back(std::move(record_shard));
+        }
+    }
+
+    int32_t n_expert;
+    std::unordered_map<std::string, tensor> tensors;
+    std::vector<shard> shards;
+    std::mutex mutex;
+    std::vector<uint8_t> scratch;
+};
+
+llama_moe_tiled_experts::llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack) :
+    pimpl(std::make_unique<impl>(manifest, pack)) {}
+
+llama_moe_tiled_experts::~llama_moe_tiled_experts() = default;
+
+std::pair<size_t, size_t> llama_moe_tiled_experts::tensor_span(const std::string & tensor_name) const {
+    const auto & tensor = pimpl->tensors.at(tensor_name);
+    return {tensor.offset, tensor.size};
+}
+
+void llama_moe_tiled_experts::read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out) {
+    if (expert < 0 || expert >= pimpl->n_expert) {
+        throw std::out_of_range("MoE expert ID is outside shard bounds");
+    }
+
+    const auto & shard = pimpl->shards[pimpl->tensors.at(tensor_name).shard_index];
+    const size_t position = shard.order.empty() ? expert : shard.order[expert];
+    if (shard.packed && !shard.packed->materialized.empty() && !shard.packed->materialized[position]) {
+        throw std::runtime_error("Hexagon expert record is not materialized: " + shard.path.string());
+    }
+
+    std::lock_guard<std::mutex> lock(pimpl->mutex);
+    // Check the open handle in case a shard was truncated after construction.
+    shard.file->seek(0, SEEK_END);
+    if (shard.file->tell() != shard.size) {
+        throw std::runtime_error("Hexagon expert shard size changed after opening: " + shard.path.string());
+    }
+    shard.file->seek(position * shard.stride, SEEK_SET);
+    pimpl->scratch.resize(shard.stride);
+    shard.file->read_raw(pimpl->scratch.data(), shard.stride);
+    if (shard.packed && crc32(pimpl->scratch) != shard.packed->checksums[position]) {
+        throw std::runtime_error("Hexagon expert record CRC mismatch: " + shard.path.string());
+    }
+    out.swap(pimpl->scratch);
 }

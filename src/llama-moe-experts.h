@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 enum class llama_moe_experts_layout {
@@ -42,6 +43,7 @@ public:
     explicit llama_moe_experts(const char * input_path);
 
     const llama_moe_experts_entry * find(const char * tensor_name) const;
+    const std::unordered_map<std::string, llama_moe_experts_entry> & tensors() const { return entries; }
     const std::string & model_arch() const { return arch; }
     llama_moe_experts_layout layout() const { return pack_layout; }
     int32_t expert_count() const { return n_expert; }
@@ -60,4 +62,23 @@ private:
     size_t n_layer = 0;
     std::unordered_map<int32_t, std::vector<int32_t>> orders;
     std::unordered_map<std::string, llama_moe_experts_entry> entries;
+};
+
+class llama_moe_tiled_experts {
+public:
+    // The backend pack function returns the tiled matrix size when both buffers are null.
+    using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+
+    llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack);
+    ~llama_moe_tiled_experts();
+
+    // Tiled byte offset and length of this tensor within a shard record.
+    std::pair<size_t, size_t> tensor_span(const std::string & tensor_name) const;
+
+    // Read the entire record from the named tensor's shard. On failure, leave out unchanged.
+    void read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out);
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
 };
