@@ -10,6 +10,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-experts.h"
+#include "llama-moe-tiled-bank.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -350,6 +352,29 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    const auto * external_experts = model.moe_experts();
+    int32_t external_slots = 0;
+    if (external_experts) {
+        if (model.devices.size() != 1 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                params.moe_cache_size != 0 || cparams.n_seq_max != 1 || params.ctx_other ||
+                params.n_rs_seq != 0 || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.no_alloc()) {
+            throw std::runtime_error("external MoE experts require a single HTP device and a single ordinary inference sequence");
+        }
+        const uint32_t n_experts = external_experts->expert_count();
+        const uint32_t top_k = external_experts->expert_used_count();
+        const uint32_t slots = params.moe_slot_bank ? params.moe_slot_bank : top_k;
+        if (slots < top_k || slots > n_experts) {
+            throw std::runtime_error("external MoE slot bank must be between top-k and expert count");
+        }
+        external_slots = slots;
+        if (slots < n_experts && cparams.n_ubatch > slots / top_k) {
+            cparams.n_ubatch = slots / top_k;
+            LLAMA_LOG_INFO("%s: limiting external MoE ubatch to %u rows for %u slots\n", __func__, cparams.n_ubatch, slots);
+        }
+    } else if (params.moe_slot_bank) {
+        throw std::runtime_error("a MoE slot bank requires an external expert pack");
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -414,6 +439,9 @@ llama_context::llama_context(
     {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
+        if (cparams.moe_random_routing && external_experts) {
+            throw std::runtime_error("external MoE experts require model routing");
+        }
 
         if (cparams.moe_random_routing && hparams.n_expert > 0) {
             LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
@@ -517,6 +545,13 @@ llama_context::llama_context(
             throw std::runtime_error("failed to initialize CPU backend");
         }
         backends.emplace_back(backend_cpu);
+
+        if (external_experts) {
+            moe_tiled_backend = backends.front().get();
+            moe_tiled_bank = std::make_unique<llama_moe_tiled_bank>(*external_experts, model.devices.front().dev, external_slots);
+            LLAMA_LOG_INFO("%s: external MoE bank on %s, %d slots, %.2f MiB\n", __func__,
+                    ggml_backend_name(moe_tiled_backend), external_slots, moe_tiled_bank->memory_size() / (1024.0 * 1024.0));
+        }
 
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
@@ -790,6 +825,9 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    if (moe_tiled_bank) {
+        ggml_backend_sched_set_post_split_callback(sched.get(), sched_supply_experts, this);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -1851,7 +1889,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        try {
+            gf = model.build_graph(gparams);
+        } catch (const std::exception & e) {
+            if (!moe_tiled_bank) {
+                throw;
+            }
+            LLAMA_LOG_ERROR("%s: cannot build external MoE graph: %s\n", __func__, e.what());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1882,6 +1929,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
+        if (moe_tiled_bank) {
+            moe_supply_failed = true;
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
@@ -2145,6 +2195,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (moe_supply_failed) {
+        LLAMA_LOG_ERROR("%s: recreate the context after external MoE supply failure\n", __func__);
+        return -3;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3072,6 +3127,8 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_tiled_bank =*/ moe_tiled_bank.get(),
+        /*.moe_tiled_backend =*/ moe_tiled_backend,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3082,6 +3139,37 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
+}
+
+ggml_status llama_context::sched_supply_experts(ggml_backend_t backend, ggml_cgraph * graph, void * user_data) {
+    auto * ctx = static_cast<llama_context *>(user_data);
+    if (backend != ctx->backend_cpu) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const auto & markers = ctx->get_gf_res_prev()->moe_slot_ids;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * tensor = ggml_graph_node(graph, i);
+        const auto marker = markers.find(tensor);
+        if (marker == markers.end()) {
+            continue;
+        }
+
+        try {
+            ggml_backend_synchronize(backend);
+            const size_t count = ggml_nelements(tensor);
+            ctx->moe_route_ids.resize(count);
+            ctx->moe_route_slots.resize(count);
+            ggml_backend_tensor_get(tensor, ctx->moe_route_ids.data(), 0, ggml_nbytes(tensor));
+            ctx->moe_tiled_bank->prepare(marker->second, ctx->moe_route_ids.data(), ctx->moe_route_slots.data(), count);
+            ggml_backend_tensor_set(tensor, ctx->moe_route_slots.data(), 0, ggml_nbytes(tensor));
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: external MoE layer %d: %s\n", __func__, marker->second, e.what());
+            ctx->moe_supply_failed = true;
+            return GGML_STATUS_FAILED;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
@@ -4148,6 +4236,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (moe_tiled_bank) {
+        ret[moe_tiled_bank->buffer_type()].context += moe_tiled_bank->memory_size();
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4446,6 +4537,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.moe_slot_bank               =*/ 0,
     };
 
     return result;
@@ -4456,11 +4548,6 @@ llama_context * llama_init_from_model(
         llama_context_params   params) {
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
-        return nullptr;
-    }
-
-    if (model->moe_experts()) {
-        LLAMA_LOG_ERROR("%s: external MoE expert inference is not available\n", __func__);
         return nullptr;
     }
 
