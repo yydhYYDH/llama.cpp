@@ -3056,6 +3056,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--moe-experts"}, "PATH",
+        "use an external Hexagon tiled expert directory or manifest",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("external MoE expert path is empty");
+            }
+            params.moe_experts_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_EXPERTS"));
+    add_opt(common_arg(
+        {"--moe-slot-bank"}, "N",
+        "number of slots in the external Hexagon expert bank (default: model top-k)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("external MoE slot count must be positive");
+            }
+            params.moe_slot_bank = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
+    add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
         "paths may live anywhere, including on different drives; --ple is an alias for --shard",

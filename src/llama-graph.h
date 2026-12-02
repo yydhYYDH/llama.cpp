@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_moe_tiled_bank;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -879,6 +880,8 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_tiled_bank   * moe_tiled_bank;
+    ggml_backend_t moe_tiled_backend;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1060,6 +1063,7 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+    std::map<const ggml_tensor *, int> moe_slot_ids;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1154,6 +1158,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_tiled_bank   * moe_tiled_bank;
+    ggml_backend_t moe_tiled_backend;
 
     const llama_hadamard * hdmd;
 

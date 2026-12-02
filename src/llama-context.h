@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_moe_tiled_bank;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -315,6 +316,7 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static ggml_status sched_supply_experts(ggml_backend_t backend, ggml_cgraph * graph, void * user_data);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -345,6 +347,11 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_moe_tiled_bank> moe_tiled_bank;
+    ggml_backend_t moe_tiled_backend = nullptr;
+    std::vector<int32_t> moe_route_ids;
+    std::vector<int32_t> moe_route_slots;
+    bool moe_supply_failed = false;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

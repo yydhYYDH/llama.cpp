@@ -5,6 +5,8 @@
 #include "cli-context.h"
 #include "../../src/llama-ext.h" // staging API: llama_model_check_moe_experts
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <signal.h>
@@ -57,6 +59,33 @@ int llama_cli(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI)) {
         return 1;
+    }
+
+    if (params.moe_experts_path.empty()) {
+        if (const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR")) {
+            params.moe_experts_path = packed_dir;
+        }
+    }
+    if (params.moe_experts_path.empty() && params.moe_slot_bank) {
+        fprintf(stderr, "--moe-slot-bank requires --moe-experts\n");
+        return 1;
+    }
+    if (!params.moe_experts_path.empty()) {
+        const bool speculative = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (!params.server_base.empty() || params.n_parallel != 1 || params.moe_cache_size ||
+                params.load_mtp || params.speculative.has_dft() || params.speculative.has_synth() || speculative) {
+            fprintf(stderr, "external MoE experts require local single-sequence inference without speculative decoding or the GGUF MoE cache\n");
+            return 1;
+        }
+        if (params.fit_params_print) {
+            fprintf(stderr, "--fit-print does not account for the external MoE bank\n");
+            return 1;
+        }
+        if (params.fit_params) {
+            fprintf(stderr, "external MoE experts disable automatic memory fitting\n");
+            params.fit_params = false;
+        }
     }
 
     llama_backend_init();
