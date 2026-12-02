@@ -14,6 +14,9 @@ GGML_BACKEND_API bool ggml_backend_is_hexagon(ggml_backend_t backend);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_hexagon_reg(void);
 
+// Registry procedure "ggml_backend_hexagon_get_arch" returns the configured HTP skel architecture.
+typedef int (*ggml_backend_hexagon_get_arch_t)(ggml_backend_reg_t reg);
+
 #ifdef  __cplusplus
 }
 #endif

@@ -24,6 +24,8 @@ pkg-adb/llama.cpp/lib/libggml-htp-v79.so
 pkg-adb/llama.cpp/lib/libggml-htp-v81.so
 ```
 
+Application code can query the configured skel architecture through the `HTP` registry without opening an HTP session. Resolve `ggml_backend_hexagon_get_arch` with `ggml_backend_reg_get_proc_address` and use the `ggml_backend_hexagon_get_arch_t` signature. For example, the value `81` identifies `libggml-htp-v81.so`. The result reflects `GGML_HEXAGON_ARCH` when set and the backend's fallback selection if detection fails. Callers should handle a missing registry or procedure before choosing a device profile.
+
 ## Memory buffers
 
 The Hexagon NPU backend takes advantage of Snapdragon unified memory where all DDR buffers are accessible by CPU, GPU, and NPU.
