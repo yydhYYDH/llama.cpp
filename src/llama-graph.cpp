@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-tiled-bank.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -25,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -1598,6 +1600,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    moe_slot_ids.clear();
 
     params = {};
 
@@ -1756,6 +1759,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_tiled_bank   (params.moe_tiled_bank),
+    moe_tiled_backend(params.moe_tiled_backend),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1943,14 +1948,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                  bool   cached) const {
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
+    ggml_tensor * external = moe_tiled_bank ? moe_tiled_bank->get_experts(w) : nullptr;
+    if (external && (!slots || w_s || x_s)) {
+        throw std::runtime_error("external MoE experts require routed slots and unscaled expert weights");
+    }
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+    ggml_tensor * weight = external ? external : w;
+    if (slots && cached) {
+        weight = moe_cache->get_experts(w);
+        w_s = w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
+        x_s = x_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
+    }
+    ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, weight, cur_mm, slots ? slots : ids, w_s, x_s);
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -1958,6 +1969,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
+
+    if (external) {
+        if (!ggml_backend_supports_op(moe_tiled_backend, res)) {
+            throw std::runtime_error(std::string("HTP cannot execute external MoE expert tensor ") + w->name);
+        }
+        ggml_backend_sched_set_tensor_backend(sched, res, moe_tiled_backend);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2554,6 +2572,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    ggml_tensor * external_slots = nullptr;
+    if (moe_tiled_bank && model.is_external_expert(down_exps)) {
+        external_slots = ggml_cont(ctx0, selected_experts);
+        cb(external_slots, "ffn_moe_slots", il);
+        ggml_backend_sched_set_tensor_backend(sched, external_slots, backend_cpu);
+        res->moe_slot_ids.emplace(external_slots, il);
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2715,7 +2741,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, selected_experts, external_slots, external_slots == nullptr) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);

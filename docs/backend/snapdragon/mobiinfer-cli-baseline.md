@@ -34,6 +34,19 @@ llama-cli --check-moe-experts dense/minicpm47-q2kdense-q1exp-30tps.gguf experts/
 
 The check opens local GGUF metadata and validates the external manifest against the decoder layers of a Qwen3 MoE or Qwen3.5 MoE model. It checks the router, expert count, top-k and routed tensor geometry, including split and fused gate/up weights where supported. The CLI exits after the metadata check, before creating an inference context. Use the release `SHA256SUMS` separately to verify the exact model, manifest and shard contents.
 
+## Run synchronous external experts on v81
+
+```sh
+llama-cli -m dense/minicpm47-q2kdense-q1exp-30tps.gguf \
+    --moe-experts experts/ --moe-slot-bank 16 \
+    --device HTP0 -ngl all -c 512 -ub 2 --no-warmup \
+    --single-turn --simple-io -p 'Explain how rain forms.' -n 8
+```
+
+Use a matching dense GGUF and tiled Q2_K/Q3_K expert pack. `LLAMA_MOE_HTP_PACKED_DIR` supplies the pack path when the CLI option is absent. The CLI uses one local sequence and one selected HTP device. The bank defaults to the model's top-k. When the bank has fewer slots than the expert count, the runtime caps `ubatch` at `slots / top-k` so every possible routed union fits. It logs the effective size and bank allocation.
+
+The router produces model expert IDs for combining the outputs. A CPU split selects the distinct IDs and loads their tiled records into the shared device bank. The expert matmuls use the corresponding slot IDs. Prefill and decode reuse these same physical buffers. A supply error stops the graph and requires a fresh context. This synchronous path is a correctness baseline for later scheduling and performance comparisons. Automatic fit, speculative decoding and the GGUF MoE cache are unavailable in this mode.
+
 ## Validate a captured sample
 
 Use the native timing lines for one completed text request. Pass the expected processed prompt and generated token counts from the fixture. If the CLI reuses a cached prefix, count only the prompt tokens it processes in this request. Prompt and decode measurements represent the CLI's reported prompt processing and generation phases. They exclude process startup and model load.
