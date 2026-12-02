@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+class llama_moe_experts;
 
 // available models
 enum llm_type {
@@ -1024,6 +1025,9 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
     bool no_alloc() const;
+
+    const llama_moe_experts * moe_experts() const;
+    bool is_external_expert(const ggml_tensor * tensor) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
