@@ -26,6 +26,14 @@ Use `Explain how rain forms in clear simple English.` as the initial text fixtur
 
 Capture argv, effective inference environment, actual device placement, ctx/batch/ubatch, expert window and bank sizes, and draft settings. Record the SoC, ROM, temperature and cache state for each sample. Save raw stdout, stderr and the native exit code in a distinct result directory per request. Use the [release bench runner](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/61b9a2c37a702eec985703434e7e4a440a413b41/bench/README.md) with explicit values to freeze the run configuration.
 
+## Check a model and expert pack pair
+
+```sh
+llama-cli --check-moe-experts dense/minicpm47-q2kdense-q1exp-30tps.gguf experts/
+```
+
+The check opens local GGUF metadata and validates the external manifest against the decoder layers of a Qwen3 MoE or Qwen3.5 MoE model. It checks the router, expert count, top-k and routed tensor geometry, including split and fused gate/up weights where supported. The CLI exits after the metadata check, before creating an inference context. Use the release `SHA256SUMS` separately to verify the exact model, manifest and shard contents.
+
 ## Validate a captured sample
 
 Use the native timing lines for one completed text request. Pass the expected processed prompt and generated token counts from the fixture. If the CLI reuses a cached prefix, count only the prompt tokens it processes in this request. Prompt and decode measurements represent the CLI's reported prompt processing and generation phases. They exclude process startup and model load.

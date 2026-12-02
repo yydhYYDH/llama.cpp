@@ -3,7 +3,10 @@
 #include "log.h"
 
 #include "cli-context.h"
+#include "../../src/llama-ext.h" // staging API: llama_model_check_moe_experts
 
+#include <cstring>
+#include <exception>
 #include <signal.h>
 
 #if defined(_WIN32)
@@ -31,6 +34,21 @@ static void signal_handler(int) {
 int llama_cli(int argc, char ** argv);
 
 int llama_cli(int argc, char ** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--check-moe-experts") == 0) {
+        if (argc != 4) {
+            fprintf(stderr, "usage: llama-cli --check-moe-experts GGUF PACK\n");
+            return 1;
+        }
+        try {
+            llama_model_check_moe_experts(argv[2], argv[3]);
+            printf("MoE expert pack matches model metadata\n");
+            return 0;
+        } catch (const std::exception & e) {
+            fprintf(stderr, "MoE expert pack check failed: %s\n", e.what());
+            return 1;
+        }
+    }
+
     common_params params;
 
     params.verbosity = LOG_LEVEL_ERROR; // by default, less verbose logs
