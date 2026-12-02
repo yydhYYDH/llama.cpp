@@ -3468,6 +3468,19 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
     return true;
 }
 
+// The v0.4.7 packer queries sizes with both pointers null, then supplies full, separate buffers.
+static size_t ggml_backend_hexagon_pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
+    if (type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q3_K) {
+        return 0;
+    }
+    const auto quant = (ggml_type) type;
+    const auto sizes = htp_get_tiled_expert_sizes(quant, ne0, ne1);
+    if (!dst && !src) {
+        return sizes.tiled;
+    }
+    return htp_pack_tiled_expert(dst, sizes.tiled, src, sizes.raw, quant, ne0, ne1);
+}
+
 static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int main_device, const float * tensor_split) {
     GGML_UNUSED(tensor_split);
     auto reg = ggml_backend_hexagon_reg();
@@ -3495,6 +3508,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_hexagon_comm_init;
+    }
+    if (strcmp(name, "ggml_backend_pack_moe_expert") == 0) {
+        return (void *) ggml_backend_hexagon_pack_moe_expert;
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *) ggml_backend_hexagon_comm_free;
