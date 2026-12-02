@@ -1238,6 +1238,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    ggml_backend_sched_post_split_callback callback_post_split;
+    void * callback_post_split_user_data;
+
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
@@ -2324,6 +2327,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        enum ggml_status post_status = GGML_STATUS_SUCCESS;
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2356,6 +2360,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(split_backend);
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                    if (sched->callback_post_split) {
+                        post_status = GGML_STATUS_ABORTED;
+                    }
                     break;
                 }
 
@@ -2363,9 +2370,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (sched->callback_post_split && post_status == GGML_STATUS_SUCCESS) {
+            post_status = sched->callback_post_split(split_backend, &split->graph, sched->callback_post_split_user_data);
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        if (post_status != GGML_STATUS_SUCCESS) {
+            return post_status;
         }
 
         prev_backend_id = split_backend_id;
@@ -2583,6 +2598,12 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_post_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_post_split_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_post_split = callback;
+    sched->callback_post_split_user_data = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

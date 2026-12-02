@@ -334,6 +334,10 @@ extern "C" {
     //
     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
 
+    // Called after dispatching a split, before dispatching the next one. The callback must
+    // synchronize the backend before inspecting its output. A failed status stops the graph.
+    typedef enum ggml_status (*ggml_backend_sched_post_split_callback)(ggml_backend_t backend, struct ggml_cgraph * graph, void * user_data);
+
     // Callback while copying input weights of a split
     // if the user returns false the scheduler simply copies the entire weight
     // the callback is called only for input weights in host buffers
@@ -388,6 +392,7 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_post_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_post_split_callback callback, void * user_data);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
