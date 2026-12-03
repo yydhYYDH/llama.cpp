@@ -19,9 +19,10 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 | **U4a** | cross-layer prediction wiring: build the next layer's router top-k into layer N's graph, feed it through the unused `selected_experts_in` channel | U2a | ~100 | prediction hit rate; read time hidden |
 | **U4b** | prefetch worker: background read of predicted experts into resident slots, with claim/publish against `flush_sync` | U4a | ~200 | late-job rate, t/s |
 | **U5** | io admission: foreground/background fifo, budget, cancel | U4b | ~300 | t/s under IO pressure; cancellation on abort |
-| **H1** | check `hmx-mm-kernels-tiled.h` against this fork's fp/int split headers; port only the delta | - | ? (likely ~0) | device: expert matmul t/s, before/after |
-| **H2** | unified HTP mm dispatch (`htp-mm-dispatch.h`), fusing five moe-exp PRs into one criterion | H1 | ~200 | device: t/s across row counts 1..64, HVX vs HMX crossover |
+| ~~H1~~ | diff `hmx-mm-kernels-tiled.h` against this fork's fp/int split headers | - | **0, closed** | none (zero-change node, green device gate) |
+| **H2** | unified HTP mm dispatch (`htp-mm-dispatch.h`), fusing five moe-exp PRs into one criterion | - | ~200 | device: t/s across row counts 1..64, HVX vs HMX crossover |
 | **H3** | graph fusion on HTP | H2 | ~300 | device: operator count + t/s |
+| **H4** | bank-aware `mul_mat_id`: add the bank base offset into the expert index so a resident bank needs no per-expert copy | U2a | ~200 | device: t/s of a hit step, plus bytes memcpy'd per token |
 
 Not migrated: `slot-state`, `slot-cache`, `unmap-state` (~1800 lines). They are
 not wired into the moe-exp runtime either - `slot.cpp` does not include them and
@@ -37,10 +38,12 @@ wanted.
                        +--> U2a --+--> U2b --> U3
                                   |
                                   +--> U4a --> U4b --> U5
+                                  |
+                                  +--> H4
 
-      H1 --> H2 --> H3
+      H2 --> H3
 
-  (H1..H3 are independent of U1..U5)
+  (H2..H3 are independent of U1..U5)
 ```
 
 Critical path for the host side: `U1a -> U2a -> U4a -> U4b -> U5`.
@@ -68,6 +71,25 @@ Two constraints that cannot be avoided:
 - the prediction for layer N+1 must be produced by layer N's graph, so the
   caller passes it to the next `build_moe_ffn` call (one line per MoE model);
 - only build it for small batches, or prefill pays a router matmul per layer.
+
+## Resolved nodes
+
+**H1 closed with no work.** moe-exp's `htp/hmx-mm-kernels-tiled.h` and this fork's
+`-fp.h` + `-int.h` are the same code: upstream split it in `e0f884d` (PR #32582),
+whose diff deletes the 1909-line file and adds the two new ones. moe-exp's copy
+is the older one - diffed against this fork's pre-split state it differs by 298
+lines and this fork already had q5_0, nvfp4 and iq2_xxs dequant, which moe-exp
+lacks. The nine symbols that look moe-exp-only are renames, inlining, or superseded
+by this fork's DMA-queue path in `matmul-ops.c` (`push_gathered_act_rows_dma`, 16
+uses; the same helper is called 0 times in moe-exp). One of them,
+`dequantize_compact_q3_k_to_fp16_task`, has no callers at all.
+
+The old plan got this wrong by seeing a file present in one tree and absent in the
+other and assuming it had to be migrated, without reading the commit that deletes it.
+
+A zero-change node ships no before/after. It closes on decisive evidence plus a
+green device gate (`test-backend-ops MUL_MAT` 1965/1965, `test-hexagon-expert-upload
+--compute`). Fabricating a comparison would be worse than having none.
 
 ## Experiment policy
 
