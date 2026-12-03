@@ -48,6 +48,9 @@ private:
 //
 // A bank smaller than the demand of one layer cannot supply it and prepare throws,
 // because no slot could survive the call.
+//
+// The slot a miss replaces comes from the policy of LLAMA_MOE_BANK_EVICT (lru, the
+// default, or lfu / lfu<N>), see llama-moe-bank-evict.h.
 class llama_moe_tiled_bank {
 public:
     // io_threads > 0 starts that many workers per shard pass; only useful when the shard is read with direct I/O
