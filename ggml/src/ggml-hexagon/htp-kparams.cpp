@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams.h"
+#include "htp-mm-dispatch.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
 
@@ -699,6 +700,15 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
+
+    // Dense MUL_MAT runs on HVX below the measured crossover. Checked first so the
+    // per-row-cost rule and the HMX row gate below cannot be confused. MUL_MAT_ID
+    // skips this and keeps its own selection.
+    if (!is_matmul_id && htp_mm_dispatch_dense_prefer_hvx(m, opt_mm_dense_hvx_max_rows)) {
+        return false;
+    }
+
+    // Fewest rows the HMX path accepts at all. Applies to both ops.
     if (m <= HTP_MM_HMX_MIN_NROWS) {
         return false;
     }

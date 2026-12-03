@@ -21,6 +21,8 @@ extern size_t opt_mbuf_static;
 extern size_t opt_mbuf_total;
 
 extern int    opt_mm_select;
+// Dense MUL_MAT rows below which HVX is preferred over HMX. -1 = built-in limit.
+extern int    opt_mm_dense_hvx_max_rows;
 extern int    opt_fa_select;
 extern int    opt_fa_split;
 extern int    opt_li_select;
