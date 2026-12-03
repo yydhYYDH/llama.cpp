@@ -76,7 +76,11 @@ for row in $rows; do
         idle_owner=$((idle_owner + 1))
         continue
     fi
+    # a freshly created worktree inherits main's last commit time, so measure from
+    # whichever is later: the last commit, or the worktree itself being created
     last=$(git -C "$wt" log -1 --format=%ct 2>/dev/null || echo 0)
+    born=$(stat -c %Y "$wt/.git" 2>/dev/null || stat -f %m "$wt/.git" 2>/dev/null || echo 0)
+    [ "$born" -gt "$last" ] && last=$born
     dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
     age=$(( (now - last) / 60 ))
     if [ "$age" -gt "$idle_limit" ] && [ "$dirty" -eq 0 ]; then
