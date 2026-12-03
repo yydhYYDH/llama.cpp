@@ -493,3 +493,5 @@ llama_build_and_test(test-moe-slot-cache.cpp
     ../src/llama-moe-slot-cache.cpp
     LABEL behavior
     LINK Threads::Threads)
+# host test of the read admission gate, no device
+llama_build_and_test(test-moe-io-admission.cpp LABEL behavior)
