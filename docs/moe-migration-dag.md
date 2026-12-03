@@ -15,7 +15,7 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 | **U1b** | overlapped read/compute inside one split: claim under lock, read outside, publish under lock | U1a | ~80 | io: per-layer latency, read time exposed on critical path |
 | **U2a** | persistent pinned bank + cross-step expert->slot map (resident hit skips the read) | U1a | ~150 | hit rate + bytes read per token, decode |
 | **U2b** | port slot manager (per-layer slots, pin, index heaps) + evict policy (lru/lfu/lfuN) | U2a | ~500 | hit rate + t/s vs U2a, several policy settings |
-| **U3** | live-union admission: replace the static ubatch clamp and the hard `throw` on overflow with runtime evict-then-admit | U2b | ~150 | overflow cases that currently throw; t/s at bank smaller than top-k*rows |
+| **U3** | make the bank capacity contract explicit: precise pre-read rejection, a logged clamp instead of a silent one, and lift the artificial `slots > n_expert` limit | U2b | ~150 | configs that used to be refused now run; before/after clamp logs; hits and evictions at the released capacity |
 | **U4a** | cross-layer prediction wiring: build the next layer's router top-k into layer N's graph, feed it through the unused `selected_experts_in` channel | U2a | ~100 | prediction hit rate; read time hidden |
 | **U4b** | prefetch worker: background read of predicted experts into resident slots, with claim/publish against `flush_sync` | U4a | ~200 | late-job rate, t/s |
 | **U5** | io admission: foreground/background fifo, budget, cancel | U4b | ~300 | t/s under IO pressure; cancellation on abort |
@@ -71,6 +71,29 @@ Two constraints that cannot be avoided:
 - the prediction for layer N+1 must be produced by layer N's graph, so the
   caller passes it to the next `build_moe_ffn` call (one line per MoE model);
 - only build it for small batches, or prefill pays a router matmul per layer.
+
+### Note on what e530dd5 absorbed
+
+`e530dd5` keys the bank by (layer, expert) and drops the step wide protection.
+Supply runs for one layer right before that layer computes, and every upload waits
+for the DSP to go idle, so only the demand of the current call has to survive.
+
+That makes cross-layer slot reuse the DEFAULT rather than a mode U3 has to add:
+a layer reuses nothing it did not install, and another layer may take the slot as
+soon as it is not needed. So "the union of a step does not fit" is no longer a
+case to handle; it is the normal steady state.
+
+Two things in U3 survive, and both are real:
+- a bank smaller than one layer's demand is rejected before any read, with the
+  numbers in the message, instead of a throw halfway through planning;
+- `slots > n_expert` was rejected at init, which blocked the one configuration
+  where residency pays: keeping a whole step resident needs about
+  `n_moe_layers * top_k` slots, and that is 288 for a 36 layer model with top-8,
+  while it has 256 experts. The bank for that config is about 260 MB.
+
+U3 itself does not raise throughput; the policy in U2b does. Its experiment is
+about availability, observability and the released capacity, and its t/s column
+stays empty until U2b lands.
 
 ## Resolved nodes
 
