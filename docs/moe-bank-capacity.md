@@ -39,6 +39,14 @@ the context is freed, so they carry no run to run noise; repeats were bit
 identical. `Generation` t/s is one sequential run each and is not a performance
 claim.
 
+t/s is only comparable at the same page cache state. The pack is 15.7 GB on a
+15.6 GB phone, so whether its pages are resident dominates every other variable.
+At a fixed bank state (1024 slots, counters 14922 / 12118 / 19059965952 in every
+run), the first run after the phone sat idle reads 1.04 t/s and a warm run reads
+5.2 t/s. A cold run of any config below can read 1.0-1.4 t/s while its counters
+and its read bytes stay exactly the same, so a single t/s number says nothing
+about a bank unless the cache state is named.
+
 ## Result
 
 | slots | slots per layer | mode | hits | misses | hit rate | bytes read | read per token | Generation t/s |
@@ -101,9 +109,85 @@ but it is enough to say that the earlier collapse is not a property of the bank
 size on this build. The address window limit is therefore not established, and
 capacity work must not be planned around it.
 
+The 1.2 t/s reading is a cache and load artifact, not bank state. The 1600 slot
+run was repeated with the expert shards pushed out of the page cache first
+(`dropcache` on the pack directory) and then again warm. The counters and the
+bytes are bit identical in the two runs and equal the counters of the old 1.2 t/s
+log, so the bank state of that log is known exactly:
+
+| 1600 slots, shared | hits / demands | hit rate | bytes read | Generation t/s |
+|---|---|---|---|---|
+| cold page cache | 17837 / 27040 | 65.97% | 14.48 GB | 5.05 |
+| warm page cache | 17837 / 27040 | 65.97% | 14.48 GB | 3.06 |
+
+A five fold t/s difference at identical counters and identical bytes cannot come
+from the bank. The warm row here happened to be slower than the cold one, which
+is the same point from the other side: t/s is host state (page cache, device
+load), not bank state.
+
+An interleaved A/B makes the same comparison load balanced. Eight passes, the run
+order rotated each pass, one run per capacity per pass, same command and
+`GGML_HEXAGON_MBUF=8G` for every run:
+
+| pass | order | 1024 | 2400 | 3200 |
+|---|---|---|---|---|
+| 1 | 1024, 2400, 3200 | 1.04 | 4.29 | 5.03 |
+| 2 | 3200, 2400, 1024 | 4.35 | 4.46 | 5.22 |
+| 3 | 1024, 2400, 3200 | 5.89 | 4.56 | 5.08 |
+| 4 | 3200, 2400, 1024 | 4.85 | 4.75 | 5.23 |
+| 5 | 1024, 2400, 3200 | 5.99 | 4.52 | 5.20 |
+| 6 | 3200, 2400, 1024 | 4.89 | 4.63 | 5.25 |
+| 7 | 1024, 2400, 3200 | 6.06 | 4.56 | 5.50 |
+| 8 | 3200, 2400, 1024 | 4.83 | 5.52 | 5.83 |
+| mean | | 4.74 | 4.66 | 5.29 |
+| 95% CI | | +/- 1.36 | +/- 0.31 | +/- 0.22 |
+
+3200 slots is the most stable column and the fastest: paired over the eight
+passes, 3200 - 2400 is +0.63 t/s with a 95% CI of +/- 0.16, which excludes zero.
+Against 1024 the paired difference is +0.56 t/s with a CI of +/- 1.31, which
+contains zero because pass 1 contributes a cold 1024 outlier; drop that pass and
+1024 averages 5.27 t/s, equal to 3200 within noise. Either way 3200 slots never
+collapses, and it reads 8.08 GB against 19.06 GB at 1024, so at equal t/s it is
+the better bank. The old 1.2 t/s row is one cold cache measurement, not a
+capacity ceiling.
+
 Consequence: 3200 shared slots already reach 81.0%, above the official engine's
 78.3%, so hit rate parity is reached without per layer backings and without a
 per layer window.
+
+## Allocating past 3200 slots
+
+The 512 MiB `GGML_HEXAGON_MBUF` default is a limit on one bank buffer, not on the
+run. This pack has three geometry banks of about 0.5 MiB per slot each, so 1024
+slots is exactly 512 MiB per bank and works at the default, while 1600 slots
+(800 MiB per bank) fails at context creation with `external MoE physical bank
+size disagrees with backend`. Raising `GGML_HEXAGON_MBUF` alone moves that gate:
+1G passes the size gate at 1600 and 2048 slots (2048 ran end to end, 1600 ran end
+to end at 4G), and 4G passes it at 3200 and 4800. Each of those runs then maps
+and executes, so the mbuf default, not the session VA window, is what stops 1600
+and 2048 slots from being created.
+
+A second gate is the session's `max_vmem`, about 3.117 GiB with the default
+`GGML_HEXAGON_VMEM`. That caps one bank buffer at about 6384 slots (0.5 MiB per
+slot), so a 6400 slot bank (3200 MiB per buffer) fails at the default and
+allocates after `GGML_HEXAGON_VMEM=8G`. The third gate is system RAM:
+
+| slots | bank | environment | hits / demands | bytes read | Generation t/s |
+|---|---|---|---|---|---|
+| 3200 | 4800 MiB | MBUF 8G | 21902 / 27040 | 8.08 GB | 5.29 (A/B mean) |
+| 4000 | 6000 MiB | MBUF 8G | 22434 / 27040 | 7.24 GB | 6.01 |
+| 4800 | 7200 MiB | MBUF 8G | 22462 / 27040 | 7.20 GB | 5.83 |
+| 6400 | 9600 MiB | MBUF 8G, VMEM 8G | 22462 / 27040 | 7.20 GB | 2.72 |
+| 8000 | 12 GiB | MBUF 8G, VMEM 8G | did not complete | - | - |
+
+The t/s column here is one run each, measured right after the interleaved A/B
+block, so it is a warm cache reading and is not a performance claim. At 4800
+slots every demand of the 84 evaluated tokens fits: 0 evictions, 22462 hits and
+4578 misses. The 6400 slot run completes but decodes at 2.72 t/s
+because the 9.6 GB bank leaves no RAM for the page cache, and an 8000 slot run
+produced no output on this 15.6 GB phone. So 4800 slots is the largest bank this
+machine can still run, and 3200 is the largest one that stays fast; slot count is
+no longer the limit for hit rate either way.
 
 ## Memory: where the capacity ceiling is
 
