@@ -1,4 +1,5 @@
 #include "../src/llama-moe-tiled-bank.h"
+#include "../src/llama-moe-bank-evict.h"
 #include "../src/llama-moe-experts.h"
 
 #include "ggml-backend-impl.h"
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -347,7 +349,139 @@ static void check_residency(const fs::path & directory, bool direct_io) {
     GGML_ASSERT(uploads == keep_uploads && held[0] == slot3);
 }
 
+// The policy spellings the environment accepts. lfu<N> keeps the half-life of the decay.
+static void check_evict_policy() {
+    using policy = llama_moe_bank_policy;
+    const auto lru = llama_moe_bank_policy_parse("lru");
+    GGML_ASSERT(lru.type == policy::kind::lru && lru.half_life == 0);
+    const auto lfu = llama_moe_bank_policy_parse("lfu");
+    GGML_ASSERT(lfu.type == policy::kind::lfu && lfu.half_life == 0);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu2").half_life == 2);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu4").half_life == 4);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu128").half_life == 128);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu0").type == policy::kind::lfu);
+    for (const char * text : { "", "LFU", "lfu2x", "lfu-1", "lru2", " lfu", "lfu 2", "0", "lfu4294967296" }) {
+        rejects([&] { llama_moe_bank_policy_parse(text); });
+    }
+}
+
+// The setting of LLAMA_MOE_BANK_EVICT reaches the bank: a bad spelling is refused at
+// construction, a known one is accepted.
+static void check_evict_setting(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+#ifndef _WIN32
+    for (const char * text : { "", "lrux", "lfu-1", "LFU", "lfu 2" }) {
+        setenv("LLAMA_MOE_BANK_EVICT", text, 1);
+        rejects([&] { llama_moe_tiled_bank bank(manifest, test_device(), 2); });
+    }
+    setenv("LLAMA_MOE_BANK_EVICT", "lfu0", 1);
+    {
+        llama_moe_tiled_bank bank(manifest, test_device(), 2);
+        GGML_ASSERT(bank.memory_size() == 3 * 4096 * 2);
+    }
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#else
+    (void) directory;
+    (void) manifest;
+#endif
+}
+
+// The victim of a miss. Per policy: A is used four times, B once, B is touched last, then
+// C misses on a full bank. lru drops the least recently used pair A, lfu keeps A and drops
+// the least used pair B.
+static void check_evict_choice(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+
+    auto run = [&](const char * policy) {
+#ifndef _WIN32
+        setenv("LLAMA_MOE_BANK_EVICT", policy, 1);
+#else
+        (void) policy;
+#endif
+        llama_moe_tiled_bank bank(manifest, test_device(), 2);
+        auto * bytes = static_cast<uint8_t *>(bank.get_experts(gate)->data);
+        auto step = [&](int32_t expert) {
+            std::array<int32_t, 1> out;
+            bank.begin_step();
+            bank.prepare(0, &expert, out.data(), 1);
+        };
+        step(0); // A
+        step(1); // B
+        step(0);
+        step(0);
+        step(0);
+        step(0);
+        step(1); // B is the more recent one
+        step(2); // C misses, A and B are both evictable
+        std::vector<uint8_t> markers(2);
+        for (int32_t slot = 0; slot < 2; ++slot) {
+            markers[slot] = bytes[slot * 4096];
+        }
+        return markers;
+    };
+    // the slots were filled in order, so slot 0 held A and slot 1 held B
+    GGML_ASSERT((run("lru") == std::vector<uint8_t>({10, 5})));
+    GGML_ASSERT((run("lfu") == std::vector<uint8_t>({0, 10})));
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#endif
+}
+
+// INV-A and the protection of one call: a slot this call already holds is never handed to
+// another expert of the call, and no pair of the bank ever sits in two slots.
+static void check_evict_invariants(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    auto * up   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(up,   "blk.0.ffn_up_exps.weight");
+
+    // the hit of a call keeps its slot, the miss of the same call takes the other one
+    llama_moe_tiled_bank two(manifest, test_device(), 2);
+    auto * two_gate = static_cast<uint8_t *>(two.get_experts(gate)->data);
+    std::array<int32_t, 2> demand{0, 1};
+    std::array<int32_t, 2> out;
+    two.begin_step();
+    two.prepare(0, demand.data(), out.data(), 2);
+    const int32_t slot0 = out[0];
+    GGML_ASSERT(slot0 != out[1]);
+    const std::array<int32_t, 2> next{0, 2};
+    two.begin_step();
+    two.prepare(0, next.data(), out.data(), next.size());
+    GGML_ASSERT(out[0] == slot0 && out[1] != slot0);
+    GGML_ASSERT(two_gate[out[0] * 4096] == 0 && two_gate[out[1] * 4096] == 10);
+
+    // the up family marks a pair by expert * 5 + 1, so a slot that holds nothing reads 0
+    llama_moe_tiled_bank churn(manifest, test_device(), 3);
+    auto * churn_up = static_cast<uint8_t *>(churn.get_experts(up)->data);
+    for (const auto & ids : std::vector<std::vector<int32_t>>{ { 0, 1, 2 }, { 1, 2, 3 }, { 0, 3 }, { 0, 1, 3 } }) {
+        std::vector<int32_t> slots(ids.size());
+        churn.begin_step();
+        churn.prepare(0, ids.data(), slots.data(), ids.size());
+        for (size_t index = 0; index < ids.size(); ++index) {
+            GGML_ASSERT(churn_up[slots[index] * 4096] == ids[index] * 5 + 1);
+            for (size_t other = index + 1; other < ids.size(); ++other) {
+                GGML_ASSERT(slots[index] != slots[other]);
+            }
+        }
+        for (int32_t first = 0; first < 3; ++first) {
+            for (int32_t second = first + 1; second < 3; ++second) {
+                const uint8_t marker = churn_up[first * 4096];
+                GGML_ASSERT(marker == 0 || marker != churn_up[second * 4096]);
+            }
+        }
+    }
+}
+
 int main() {
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#endif
+    check_evict_policy();
     check_split_callback();
     llama_moe_tiled_selection selection;
     const std::array<int32_t, 6> ids{3, 1, 3, 2, 1, 2};
@@ -439,6 +573,12 @@ int main() {
     rejects([&] { bank.prepare(0, fresh.data(), output.data(), fresh.size()); });
     GGML_ASSERT(output[0] == -9);
     GGML_ASSERT((input == std::array<int32_t, 4>({3, 1, 3, 1})));
+
+    // the victim choice and its invariants, on their own fixtures
+    fixture evict_data;
+    check_evict_setting(evict_data.directory);
+    check_evict_choice(evict_data.directory);
+    check_evict_invariants(evict_data.directory);
 
     // the resident map must behave the same for both read paths
     fixture residency_data;
