@@ -377,6 +377,14 @@ llama_context::llama_context(
                     "(%u rows of %u experts), got %u",
                     top_k * (cparams.n_rs_seq + 1), cparams.n_rs_seq + 1, top_k, slots));
         }
+        // a speculative step verifies the draft tokens plus one row in a single ubatch, and the
+        // bank caps that ubatch at slots / top-k, so the bank must hold the whole verify batch
+        if (cparams.n_rs_seq > 0 && slots / top_k < cparams.n_rs_seq + 1) {
+            throw std::runtime_error(format(
+                    "speculative decoding with external MoE experts needs a bank of at least %u slots "
+                    "(%u rows of %u experts), got %u",
+                    top_k * (cparams.n_rs_seq + 1), cparams.n_rs_seq + 1, top_k, slots));
+        }
         external_slots = slots;
         const uint32_t rows = (uint32_t) llama_moe_bank::max_rows_for_slot_bank((int32_t) cparams.n_ubatch,
                 (int32_t) top_k, (int32_t) n_experts, (int32_t) slots);
