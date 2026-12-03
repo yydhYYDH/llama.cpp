@@ -57,6 +57,12 @@ for row in $rows; do
         ;;
     esac
 
+    if [ "$mark" = "!" ]; then
+        open_rows=$((open_rows + 1))
+        printf '%-9s %-10s %-28s %s\n' "blocked" "-" "-" "$title: waiting on evidence, no owner on purpose"
+        continue
+    fi
+
     open_rows=$((open_rows + 1))
     if [ -z "$owner" ]; then
         printf '%-9s %-10s %-28s %s\n' "UNDISPATCH" "-" "-" "$title: nobody owns this row"
