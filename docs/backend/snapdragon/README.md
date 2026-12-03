@@ -348,6 +348,20 @@ domain 3` and then `user err 0x80000600` before aborting. Open sessions recover 
 command then passes. Wait about ten seconds after deploying files, then retry once before treating a failure as a
 regression. A failure that repeats on every attempt is real.
 
+### Reading the external MoE bank counters
+
+The external MoE bank logs its counters when the context is freed, in one line:
+
+```
+llama_context: external MoE bank: hits 0, misses 27040, evictions 26912, unchanged 0, union_max 8, bytes_read 42530242560
+```
+
+The hit rate is `hits / (hits + misses)`.
+
+`llama-cli` drops the INFO messages of libllama by default, and libllama maps its own INFO level to
+`LOG_LEVEL_TRACE`, so a run needs `-lv 4` for that line and for the `ggml-hex` startup messages. `-lv 3` only shows
+the messages of the tools themselves. A run without `-lv 4` silently has no counters.
+
 ## Throughput Baseline
 
 These numbers only check that the HTP path is healthy on a given device. They use a dense 0.5B model, so they do not
