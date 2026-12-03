@@ -78,6 +78,12 @@ public:
     // Read the entire record from the named tensor's shard. On failure, leave out unchanged.
     void read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out);
 
+    // Read the records of several experts of one shard in one pass, in the given order.
+    // Records that repeat are read once. out[k] holds the record of experts[k].
+    // threads 0 reads serially. On failure, out holds the records read so far.
+    void read_records(const std::string & tensor_name, const std::vector<int32_t> & experts, size_t threads,
+            std::vector<std::vector<uint8_t>> & out);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

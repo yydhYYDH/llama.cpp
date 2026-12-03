@@ -3076,6 +3076,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
     add_opt(common_arg(
+        {"--moe-io-threads"}, "N",
+        "threads that read the external Hexagon expert records of one layer (default: 1, serial; only overlaps with --moe-io-direct)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("external MoE IO thread count must be positive");
+            }
+            params.moe_io_threads = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_IO_THREADS"));
+    add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
         "paths may live anywhere, including on different drives; --ple is an alias for --shard",

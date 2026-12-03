@@ -483,6 +483,24 @@ struct llama_file::impl {
         }
     }
 
+    void pread_raw(void * ptr, size_t len, size_t offset) const {
+        if (len == 0) {
+            return;
+        }
+        if ((size_t) (off_t) offset != offset) {
+            throw std::runtime_error("read offset is out of range: " + fname);
+        }
+        // a buffered stream has no positional read, so the position is saved and restored
+        const off_t saved = llama_mmap_ftell(fp);
+        if (saved == -1 || llama_mmap_fseek(fp, (off_t) offset, SEEK_SET) == -1) {
+            throw std::runtime_error("seek error: " + fname);
+        }
+        const_cast<impl *>(this)->read_raw_unsafe(ptr, len);
+        if (llama_mmap_fseek(fp, saved, SEEK_SET) == -1) {
+            throw std::runtime_error("seek error: " + fname);
+        }
+    }
+
     void read_raw_unsafe(void * ptr, size_t len) {
         if (len == 0) {
             return;
@@ -668,6 +686,7 @@ int llama_file::file_id() const {
 }
 
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
+void llama_file::pread_raw(void * ptr, size_t len, size_t offset) const { pimpl->pread_raw(ptr, len, offset); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 

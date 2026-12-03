@@ -38,6 +38,9 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    // read len bytes at offset; a buffered stream seeks and restores, a direct one needs aligned positions
+    void pread_raw(void * ptr, size_t len, size_t offset) const;
+
     bool has_direct_io() const;
 private:
     struct impl;
