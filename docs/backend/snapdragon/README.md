@@ -311,9 +311,15 @@ descriptor opened with `exec 8>file` is CLOEXEC there, so toybox `flock(1)`
 reads a closed descriptor and fails. The lock here is a host-side `mkdir(2)`,
 which is atomic and needs no descriptor.
 
-The lock never blocks work forever. It waits, prints `LOCK-BUSY`, and then
-continues: real mutual exclusion is scheduling between agents, the lock is only
-a signal. A lock whose holder process is gone is stolen.
+The lock waits, then gives up: `devlock run` exits with status 3 and does NOT
+run the command when it cannot get the lock, so a busy phone never produces a
+measurement that is silently mixed with another run. A holder that died, or a
+lock past its deadline, is stolen.
+
+Pass the serial and an owner name so `devlock status` says who is using which
+phone. A bare `devlock acquire` holds the phone until `devlock release`, and the
+lock carries a deadline rather than a process id, because `acquire` itself is a
+short lived process.
 
 ### Who uses which phone
 
