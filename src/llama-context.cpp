@@ -548,7 +548,8 @@ llama_context::llama_context(
 
         if (external_experts) {
             moe_tiled_backend = backends.front().get();
-            moe_tiled_bank = std::make_unique<llama_moe_tiled_bank>(*external_experts, model.devices.front().dev, external_slots);
+            moe_tiled_bank = std::make_unique<llama_moe_tiled_bank>(*external_experts, model.devices.front().dev, external_slots,
+                    params.moe_io_threads);
             LLAMA_LOG_INFO("%s: external MoE bank on %s, %d slots, %.2f MiB\n", __func__,
                     ggml_backend_name(moe_tiled_backend), external_slots, moe_tiled_bank->memory_size() / (1024.0 * 1024.0));
         }
@@ -4538,6 +4539,7 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
+        /*.moe_io_threads              =*/ 0,
     };
 
     return result;

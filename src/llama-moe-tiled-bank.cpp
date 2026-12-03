@@ -48,8 +48,8 @@ struct llama_moe_tiled_bank::impl {
 
     using key = std::tuple<std::string, ggml_type, int64_t, int64_t>;
 
-    impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity) :
-        dev(device), n_expert(manifest.expert_count()), n_slots(capacity) {
+    impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads) :
+        dev(device), n_expert(manifest.expert_count()), n_slots(capacity), io_threads(io_threads) {
         if (!dev || manifest.layout() != llama_moe_experts_layout::hexagon_tiled ||
                 n_slots <= 0 || n_slots > n_expert) {
             throw std::invalid_argument("external MoE bank requires a tiled pack, device and valid capacity");
@@ -134,11 +134,12 @@ struct llama_moe_tiled_bank::impl {
     std::unordered_map<std::string, binding> tensors;
     std::unordered_map<int32_t, std::map<std::filesystem::path, std::vector<std::string>>> layers;
     llama_moe_tiled_selection selection;
-    std::vector<uint8_t> record;
+    std::vector<std::vector<uint8_t>> records;
+    size_t io_threads = 0;
 };
 
-llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity) :
-    pimpl(std::make_unique<impl>(manifest, device, capacity)) {}
+llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads) :
+    pimpl(std::make_unique<impl>(manifest, device, capacity, io_threads)) {}
 
 llama_moe_tiled_bank::~llama_moe_tiled_bank() = default;
 
@@ -181,13 +182,18 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         throw std::out_of_range("external MoE demand layer is absent from the manifest");
     }
     pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_slots);
-    for (size_t slot = 0; slot < pimpl->selection.experts.size(); ++slot) {
-        for (const auto & [path, names] : found->second) {
-            pimpl->reader->read_record(names.front(), pimpl->selection.experts[slot], pimpl->record);
+
+    // read every record of the layer before uploading, so the reads of one shard share one pass
+    const auto & uniq = pimpl->selection.experts;
+    for (const auto & [path, names] : found->second) {
+        pimpl->records.clear();
+        pimpl->reader->read_records(names.front(), uniq, pimpl->io_threads, pimpl->records);
+        for (size_t slot = 0; slot < uniq.size(); ++slot) {
+            const auto & record = pimpl->records[slot];
             for (const auto & name : names) {
                 const auto & binding = pimpl->tensors.at(name);
-                if (binding.offset > pimpl->record.size() || binding.size > pimpl->record.size() - binding.offset ||
-                        !pimpl->upload(binding.bank, slot, pimpl->record.data() + binding.offset, binding.size)) {
+                if (binding.offset > record.size() || binding.size > record.size() - binding.offset ||
+                        !pimpl->upload(binding.bank, slot, record.data() + binding.offset, binding.size)) {
                     throw std::runtime_error("failed to upload external MoE expert tensor: " + name);
                 }
             }

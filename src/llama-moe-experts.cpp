@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cctype>
 #include <fstream>
@@ -12,6 +13,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -195,22 +198,36 @@ void validate_shard(std::vector<const llama_moe_experts_entry *> & group, int32_
     }
 }
 
+// slicing by 8: the checksum is part of the expert read, the byte-wise table is 5x slower
 uint32_t crc32(const std::vector<uint8_t> & record) {
-    static constexpr auto table = [] {
-        std::array<uint32_t, 256> result = {};
-        for (uint32_t i = 0; i < result.size(); ++i) {
+    static constexpr auto tables = [] {
+        std::array<std::array<uint32_t, 256>, 8> result = {};
+        for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int bit = 0; bit < 8; ++bit) {
                 c = (c >> 1) ^ (c & 1 ? 0xedb88320u : 0);
             }
-            result[i] = c;
+            result[0][i] = c;
+        }
+        for (size_t k = 1; k < result.size(); ++k) {
+            for (size_t i = 0; i < 256; ++i) {
+                result[k][i] = (result[k - 1][i] >> 8) ^ result[0][result[k - 1][i] & 0xff];
+            }
         }
         return result;
     }();
 
+    const uint8_t * data = record.data();
+    const size_t size = record.size();
     uint32_t c = UINT32_MAX;
-    for (const uint8_t byte : record) {
-        c = (c >> 8) ^ table[(c ^ byte) & 0xff];
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        c = tables[7][data[i] ^ (c & 0xff)] ^ tables[6][data[i + 1] ^ ((c >> 8) & 0xff)] ^
+            tables[5][data[i + 2] ^ ((c >> 16) & 0xff)] ^ tables[4][data[i + 3] ^ (c >> 24)] ^
+            tables[3][data[i + 4]] ^ tables[2][data[i + 5]] ^ tables[1][data[i + 6]] ^ tables[0][data[i + 7]];
+    }
+    for (; i < size; ++i) {
+        c = (c >> 8) ^ tables[0][(c ^ data[i]) & 0xff];
     }
     return ~c;
 }
@@ -375,7 +392,7 @@ struct llama_moe_tiled_experts::impl {
         std::shared_ptr<const llama_moe_packed_shard> packed;
     };
 
-    explicit impl(const llama_moe_experts & manifest, pack_fn pack) : n_expert(manifest.expert_count()) {
+    impl(const llama_moe_experts & manifest, pack_fn pack) : n_expert(manifest.expert_count()) {
         if (manifest.layout() != llama_moe_experts_layout::hexagon_tiled || !pack) {
             throw std::invalid_argument("MoE tiled reader requires hexagon-tiled-v1 and a backend pack function");
         }
@@ -418,7 +435,6 @@ struct llama_moe_tiled_experts::impl {
     std::unordered_map<std::string, tensor> tensors;
     std::vector<shard> shards;
     std::mutex mutex;
-    std::vector<uint8_t> scratch;
 };
 
 llama_moe_tiled_experts::llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack) :
@@ -432,27 +448,93 @@ std::pair<size_t, size_t> llama_moe_tiled_experts::tensor_span(const std::string
 }
 
 void llama_moe_tiled_experts::read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out) {
-    if (expert < 0 || expert >= pimpl->n_expert) {
-        throw std::out_of_range("MoE expert ID is outside shard bounds");
-    }
+    std::vector<std::vector<uint8_t>> records;
+    read_records(tensor_name, { expert }, 0, records);
+    out.swap(records.front());
+}
 
+void llama_moe_tiled_experts::read_records(const std::string & tensor_name, const std::vector<int32_t> & experts, size_t threads,
+        std::vector<std::vector<uint8_t>> & out) {
     const auto & shard = pimpl->shards[pimpl->tensors.at(tensor_name).shard_index];
-    const size_t position = shard.order.empty() ? expert : shard.order[expert];
-    if (shard.packed && !shard.packed->materialized.empty() && !shard.packed->materialized[position]) {
-        throw std::runtime_error("Hexagon expert record is not materialized: " + shard.path.string());
+    if (threads > std::numeric_limits<size_t>::max() / shard.stride) {
+        throw std::out_of_range("MoE expert batch request size is too large");
     }
 
+    std::vector<size_t> jobs(experts.size());
+    std::vector<size_t> job_of(experts.size());
+    std::unordered_map<size_t, size_t> seen;
+    for (size_t k = 0; k < experts.size(); ++k) {
+        const int32_t expert = experts[k];
+        if (expert < 0 || expert >= pimpl->n_expert) {
+            throw std::out_of_range("MoE expert ID is outside shard bounds");
+        }
+        const size_t position = shard.order.empty() ? (size_t) expert : (size_t) shard.order[expert];
+        if (shard.packed && !shard.packed->materialized.empty() && !shard.packed->materialized[position]) {
+            throw std::runtime_error("Hexagon expert record is not materialized: " + shard.path.string());
+        }
+        // one read serves every expert that maps to the same position
+        const auto [it, inserted] = seen.emplace(position, k);
+        if (inserted) {
+            jobs[k] = position;
+        }
+        job_of[k] = it->second;
+    }
+
+    out.assign(experts.size(), {});
     std::lock_guard<std::mutex> lock(pimpl->mutex);
     // Check the open handle in case a shard was truncated after construction.
     shard.file->seek(0, SEEK_END);
     if (shard.file->tell() != shard.size) {
         throw std::runtime_error("Hexagon expert shard size changed after opening: " + shard.path.string());
     }
-    shard.file->seek(position * shard.stride, SEEK_SET);
-    pimpl->scratch.resize(shard.stride);
-    shard.file->read_raw(pimpl->scratch.data(), shard.stride);
-    if (shard.packed && crc32(pimpl->scratch) != shard.packed->checksums[position]) {
-        throw std::runtime_error("Hexagon expert record CRC mismatch: " + shard.path.string());
+
+    // a worker must never throw: a std::thread body that throws calls std::terminate
+    std::string error;
+    auto run = [&](size_t first, size_t step) noexcept {
+        try {
+            std::vector<uint8_t> record(shard.stride);
+            for (size_t k = first; k < jobs.size(); k += step) {
+                if (jobs[k] == std::numeric_limits<size_t>::max()) {
+                    continue;
+                }
+                shard.file->pread_raw(record.data(), shard.stride, jobs[k] * shard.stride);
+                if (shard.packed && crc32(record) != shard.packed->checksums[jobs[k]]) {
+                    throw std::runtime_error("Hexagon expert record CRC mismatch: " + shard.path.string());
+                }
+                out[k] = record;
+            }
+        } catch (const std::exception & e) {
+            error = e.what();
+        } catch (...) {
+            error = "unknown error while reading a Hexagon expert record";
+        }
+    };
+
+    const size_t workers = std::min<size_t>(threads == 0 ? 1 : threads, jobs.size());
+    if (workers <= 1) {
+        run(0, 1);
+    } else {
+        std::vector<std::thread> pool;
+        try {
+            pool.reserve(workers - 1);
+            for (size_t w = 1; w < workers; ++w) {
+                pool.emplace_back(run, w, workers);
+            }
+        } catch (const std::system_error &) {
+            // no thread for the extra workers, the run below still reads every record
+        }
+        run(0, pool.size() + 1);
+        for (auto & thread : pool) {
+            thread.join();
+        }
     }
-    out.swap(pimpl->scratch);
+    if (!error.empty()) {
+        throw std::runtime_error(error);
+    }
+
+    for (size_t k = 0; k < experts.size(); ++k) {
+        if (job_of[k] != k) {
+            out[k] = out[job_of[k]];
+        }
+    }
 }

@@ -442,6 +442,10 @@ extern "C" {
 
         // [EXPERIMENTAL] External tiled expert slots in the context. 0 uses the model's top-k.
         uint32_t moe_slot_bank;
+
+        // [EXPERIMENTAL] Threads that read the external tiled expert records of one layer. 0 uses the default, 1 reads serially.
+        uint32_t moe_io_threads;
+
     };
 
     struct llama_model_tensor_override {
