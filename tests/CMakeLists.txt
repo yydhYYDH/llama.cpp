@@ -481,3 +481,15 @@ if (GGML_HEXAGON AND GGML_BACKEND_DL AND NOT LLAMA_USE_SYSTEM_GGML)
     # Run manually with the matching Hexagon module and a connected HTP device.
     llama_build(test-hexagon-expert-upload.cpp LINK ggml)
 endif()
+
+# Host-only tests of the per-layer slot window: no backend, no llama link.
+llama_build_and_test(test-moe-slot-state.cpp
+    ../src/llama-moe-slot-state.cpp
+    LABEL behavior
+    LINK Threads::Threads)
+
+llama_build_and_test(test-moe-slot-cache.cpp
+    ../src/llama-moe-slot-state.cpp
+    ../src/llama-moe-slot-cache.cpp
+    LABEL behavior
+    LINK Threads::Threads)
