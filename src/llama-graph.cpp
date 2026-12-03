@@ -2654,7 +2654,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             const auto & layer = model.layers[target];
-            if (layer.ffn_gate_inp == nullptr || layer.ffn_gate_inp->ne[0] != n_expert || layer.ffn_gate_inp->ne[1] != n_embd) {
+            // the router is [n_embd, n_expert], the same shape build_lora_mm expects as src0
+            if (layer.ffn_gate_inp == nullptr || layer.ffn_gate_inp->ne[0] != n_embd || layer.ffn_gate_inp->ne[1] != n_expert) {
                 continue;
             }
             if (!model.is_external_expert(layer.ffn_down_exps)) {
