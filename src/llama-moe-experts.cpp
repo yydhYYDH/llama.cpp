@@ -7,6 +7,7 @@
 #include <atomic>
 #include <charconv>
 #include <cctype>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -199,7 +200,7 @@ void validate_shard(std::vector<const llama_moe_experts_entry *> & group, int32_
 }
 
 // slicing by 8: the checksum is part of the expert read, the byte-wise table is 5x slower
-uint32_t crc32(const std::vector<uint8_t> & record) {
+uint32_t crc32(const uint8_t * data, size_t size) {
     static constexpr auto tables = [] {
         std::array<std::array<uint32_t, 256>, 8> result = {};
         for (uint32_t i = 0; i < 256; ++i) {
@@ -217,8 +218,6 @@ uint32_t crc32(const std::vector<uint8_t> & record) {
         return result;
     }();
 
-    const uint8_t * data = record.data();
-    const size_t size = record.size();
     uint32_t c = UINT32_MAX;
     size_t i = 0;
     for (; i + 8 <= size; i += 8) {
@@ -230,6 +229,10 @@ uint32_t crc32(const std::vector<uint8_t> & record) {
         c = (c >> 8) ^ tables[0][(c ^ data[i]) & 0xff];
     }
     return ~c;
+}
+
+uint32_t crc32(const std::vector<uint8_t> & record) {
+    return crc32(record.data(), record.size());
 }
 
 } // namespace
@@ -390,6 +393,7 @@ struct llama_moe_tiled_experts::impl {
         size_t size = 0;
         std::vector<int32_t> order;
         std::shared_ptr<const llama_moe_packed_shard> packed;
+        std::vector<llama_moe_tiled_part> parts;
     };
 
     impl(const llama_moe_experts & manifest, pack_fn pack, bool direct_io) : n_expert(manifest.expert_count()) {
@@ -417,6 +421,7 @@ struct llama_moe_tiled_experts::impl {
                     throw std::runtime_error("unsupported Hexagon expert type or shape: " + entry->tensor_name);
                 }
                 tensors.emplace(entry->tensor_name, tensor{shards.size(), record_shard.stride, size});
+                record_shard.parts.push_back(llama_moe_tiled_part{record_shard.stride, size});
                 record_shard.stride = add_size(record_shard.stride, size);
             }
             if (record_shard.packed && record_shard.stride != record_shard.packed->stride) {
@@ -445,6 +450,129 @@ llama_moe_tiled_experts::~llama_moe_tiled_experts() = default;
 std::pair<size_t, size_t> llama_moe_tiled_experts::tensor_span(const std::string & tensor_name) const {
     const auto & tensor = pimpl->tensors.at(tensor_name);
     return {tensor.offset, tensor.size};
+}
+
+std::vector<llama_moe_tiled_part> llama_moe_tiled_experts::shard_parts(const std::string & tensor_name) const {
+    return pimpl->shards[pimpl->tensors.at(tensor_name).shard_index].parts;
+}
+
+void llama_moe_tiled_experts::read_records_into(const std::string & tensor_name, const std::vector<int32_t> & experts,
+        size_t threads, const std::vector<std::vector<uint8_t *>> & dest) {
+    const auto & shard = pimpl->shards[pimpl->tensors.at(tensor_name).shard_index];
+    if (dest.size() != experts.size()) {
+        throw std::invalid_argument("MoE expert destination count disagrees with the request");
+    }
+    for (const auto & parts : dest) {
+        if (parts.size() != shard.parts.size()) {
+            throw std::invalid_argument("MoE expert destination has the wrong number of parts");
+        }
+        for (size_t index = 0; index < parts.size(); ++index) {
+            if (!parts[index]) {
+                throw std::invalid_argument("MoE expert destination is null");
+            }
+        }
+    }
+    if (threads > std::numeric_limits<size_t>::max() / shard.stride) {
+        throw std::out_of_range("MoE expert batch request size is too large");
+    }
+
+    std::vector<size_t> jobs(experts.size());
+    std::vector<size_t> job_of(experts.size());
+    std::unordered_map<size_t, size_t> seen;
+    for (size_t k = 0; k < experts.size(); ++k) {
+        const int32_t expert = experts[k];
+        if (expert < 0 || expert >= pimpl->n_expert) {
+            throw std::out_of_range("MoE expert ID is outside shard bounds");
+        }
+        const size_t position = shard.order.empty() ? (size_t) expert : (size_t) shard.order[expert];
+        if (shard.packed && !shard.packed->materialized.empty() && !shard.packed->materialized[position]) {
+            throw std::runtime_error("Hexagon expert record is not materialized: " + shard.path.string());
+        }
+        const auto [it, inserted] = seen.emplace(position, k);
+        if (inserted) {
+            jobs[k] = position;
+        }
+        job_of[k] = it->second;
+    }
+
+    std::lock_guard<std::mutex> lock(pimpl->mutex);
+    shard.file->seek(0, SEEK_END);
+    if (shard.file->tell() != shard.size) {
+        throw std::runtime_error("Hexagon expert shard size changed after opening: " + shard.path.string());
+    }
+
+    std::string error;
+    auto run = [&](size_t first, size_t step) noexcept {
+        try {
+            // an unbuffered read cannot land in the device mapping, so it bounces through
+            // one aligned record buffer; a buffered read writes the destination directly
+            const bool bounce = shard.file->has_direct_io();
+            void * raw = nullptr;
+            if (bounce) {
+                const size_t alignment = std::max<size_t>(shard.file->read_alignment(), 64);
+                if (posix_memalign(&raw, alignment, shard.stride) != 0) {
+                    throw std::runtime_error("failed to align an expert record buffer");
+                }
+            }
+            const std::unique_ptr<void, decltype(&free)> buffer(raw, free);
+            for (size_t k = first; k < jobs.size(); k += step) {
+                if (jobs[k] == std::numeric_limits<size_t>::max()) {
+                    continue;
+                }
+                const size_t position = jobs[k];
+                if (bounce) {
+                    auto * record = static_cast<uint8_t *>(raw);
+                    shard.file->pread_raw(record, shard.stride, position*shard.stride);
+                    for (size_t index = 0; index < shard.parts.size(); ++index) {
+                        const auto & part = shard.parts[index];
+                        std::memcpy(dest[k][index], record + part.offset, part.size);
+                    }
+                } else {
+                    for (size_t index = 0; index < shard.parts.size(); ++index) {
+                        const auto & part = shard.parts[index];
+                        shard.file->pread_raw(dest[k][index], part.size, position*shard.stride + part.offset);
+                    }
+                }
+            }
+        } catch (const std::exception & e) {
+            error = e.what();
+        } catch (...) {
+            error = "unknown error while reading a Hexagon expert record";
+        }
+    };
+
+    // pread keeps its own position, so both read modes overlap across these threads
+    const size_t workers = std::min<size_t>(threads == 0 ? 1 : threads, jobs.size());
+    if (workers <= 1 || !shard.file->pread_parallel()) {
+        run(0, 1);
+    } else {
+        std::vector<std::thread> pool;
+        try {
+            pool.reserve(workers - 1);
+            for (size_t w = 1; w < workers; ++w) {
+                pool.emplace_back(run, w, workers);
+            }
+        } catch (const std::system_error &) {
+            // no thread for the extra workers, the run below still reads every record
+        }
+        run(0, pool.size() + 1);
+        for (auto & thread : pool) {
+            thread.join();
+        }
+    }
+    if (!error.empty()) {
+        throw std::runtime_error(error);
+    }
+
+    // a repeated expert was read once, so the other destinations take a copy
+    for (size_t k = 0; k < experts.size(); ++k) {
+        if (job_of[k] == k) {
+            continue;
+        }
+        for (size_t index = 0; index < shard.parts.size(); ++index) {
+            std::memcpy(dest[k][index], dest[job_of[k]][index], shard.parts[index].size);
+        }
+    }
 }
 
 void llama_moe_tiled_experts::read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out) {
@@ -492,16 +620,23 @@ void llama_moe_tiled_experts::read_records(const std::string & tensor_name, cons
     std::string error;
     auto run = [&](size_t first, size_t step) noexcept {
         try {
-            std::vector<uint8_t> record(shard.stride);
+            // direct IO rejects an unaligned destination, so the record buffer is aligned
+            void * raw = nullptr;
+            const size_t alignment = std::max<size_t>(shard.file->read_alignment(), 64);
+            if (posix_memalign(&raw, alignment, shard.stride) != 0) {
+                throw std::runtime_error("failed to align an expert record buffer");
+            }
+            const std::unique_ptr<void, decltype(&free)> buffer(raw, free);
+            auto * record = static_cast<uint8_t *>(raw);
             for (size_t k = first; k < jobs.size(); k += step) {
                 if (jobs[k] == std::numeric_limits<size_t>::max()) {
                     continue;
                 }
-                shard.file->pread_raw(record.data(), shard.stride, jobs[k] * shard.stride);
-                if (shard.packed && crc32(record) != shard.packed->checksums[jobs[k]]) {
+                shard.file->pread_raw(record, shard.stride, jobs[k] * shard.stride);
+                if (shard.packed && crc32(record, shard.stride) != shard.packed->checksums[jobs[k]]) {
                     throw std::runtime_error("Hexagon expert record CRC mismatch: " + shard.path.string());
                 }
-                out[k] = record;
+                out[k].assign(record, record + shard.stride);
             }
         } catch (const std::exception & e) {
             error = e.what();
@@ -510,9 +645,9 @@ void llama_moe_tiled_experts::read_records(const std::string & tensor_name, cons
         }
     };
 
-    // threads only help on an unbuffered stream, a buffered one serializes the reads anyway
+    // pread keeps its own position, so both read modes overlap across these threads
     const size_t workers = std::min<size_t>(threads == 0 ? 1 : threads, jobs.size());
-    if (workers <= 1 || !shard.file->has_direct_io()) {
+    if (workers <= 1 || !shard.file->pread_parallel()) {
         run(0, 1);
     } else {
         std::vector<std::thread> pool;
