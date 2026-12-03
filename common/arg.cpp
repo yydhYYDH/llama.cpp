@@ -3064,7 +3064,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_experts_path = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_EXPERTS"));
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_MOE_EXPERTS"));
     add_opt(common_arg(
         {"--moe-slot-bank"}, "N",
         "number of slots in the external Hexagon expert bank (default: model top-k)",
@@ -3074,7 +3074,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_slot_bank = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
     add_opt(common_arg(
         {"--moe-io-threads"}, "N",
         "threads that read the external Hexagon expert records of one layer (default: 1, serial; only overlaps with --moe-io-direct)",
