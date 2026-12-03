@@ -133,9 +133,8 @@ struct llama_moe_tiled_bank::impl {
                 }
             }
         }
+        slot_layer.assign(n_slots, -1);
         slot_expert.assign(n_slots, -1);
-        expert_slot.assign(n_expert, -1);
-        step_demand.assign(n_expert, 0);
     }
 
     ggml_backend_dev_t dev;
@@ -153,15 +152,17 @@ struct llama_moe_tiled_bank::impl {
     std::vector<std::vector<uint8_t>> records;
     size_t io_threads = 0;
 
-    // resident expert of each slot, -1 when the slot holds nothing
-    std::vector<int32_t> slot_expert;
-    // bank slot of each expert, -1 when the expert is not resident
-    std::vector<int32_t> expert_slot;
-    // experts the layers of the current step have demanded so far
-    std::vector<uint8_t> step_demand;
+    // a slot holds the record of one (layer, expert) pair. The shard is per layer, so the
+    // same expert id of two layers is different bytes and the two must not share a slot.
+    std::vector<int32_t> slot_layer;   // [n_slots] layer of the record, -1 when empty
+    std::vector<int32_t> slot_expert;  // [n_slots] expert of the record, -1 when empty
+    // layer -> [n_expert] slot holding that pair, -1 when not resident
+    std::unordered_map<int32_t, std::vector<int32_t>> expert_slot;
     // slot taken by the next miss, the slots are reused in turn
     int32_t next_slot = 0;
     llama_moe_tiled_bank_stats stats;
+    // counters of the current step, reset by begin_step
+    size_t step_evicted = 0;
 };
 
 llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
@@ -198,7 +199,7 @@ const llama_moe_tiled_bank_stats & llama_moe_tiled_bank::stats() const {
 }
 
 void llama_moe_tiled_bank::begin_step() {
-    std::fill(pimpl->step_demand.begin(), pimpl->step_demand.end(), 0);
+    pimpl->step_evicted = 0;
 }
 
 void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t * output, size_t count) {
@@ -218,26 +219,36 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
 
     pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_slots);
     const auto & uniq = pimpl->selection.experts;
-    auto & slot_expert = pimpl->slot_expert;
 
-    // a slot is free when this call has not taken it and this step does not need its expert.
-    // The scan is linear; an eviction policy brings its own indexes.
+    auto & resident = pimpl->expert_slot[layer];
+    if (resident.empty()) {
+        resident.assign(pimpl->n_expert, -1);
+    }
+
+    // supply runs for one layer right before that layer computes, and every upload waits for
+    // the DSP to go idle, so only this layer's demand has to survive: a slot may be reused
+    // for another layer as soon as this layer no longer needs it
     std::vector<uint8_t> taken(pimpl->n_slots, 0);
-    auto take_slot = [&]() {
+    auto take_slot = [&](const std::vector<uint8_t> & demand) {
+        // this layer keeps the slots it was given in this call
         for (int32_t step = 0; step < pimpl->n_slots; ++step) {
             const int32_t slot = (pimpl->next_slot + step) % pimpl->n_slots;
-            if (!taken[slot] && (slot_expert[slot] < 0 || !pimpl->step_demand[slot_expert[slot]])) {
+            const int32_t held = pimpl->slot_expert[slot];
+            const bool kept = pimpl->slot_layer[slot] == layer && held >= 0 && demand[held];
+            if (!taken[slot] && !kept) {
                 taken[slot] = 1;
                 pimpl->next_slot = (slot + 1) % pimpl->n_slots;
                 return slot;
             }
         }
-        throw std::runtime_error("external MoE bank has no slot the current step can spare");
+        // every slot holds a pair this layer still needs, so the layer needs more slots than
+        // the bank has and the layer cannot be supplied at all
+        throw std::runtime_error("external MoE bank is smaller than the demand of one layer");
     };
 
-    // mark the whole demand first, so a hit is never evicted to make room for a miss
+    std::vector<uint8_t> demand(pimpl->n_expert, 0);
     for (const int32_t expert : uniq) {
-        pimpl->step_demand[expert] = 1;
+        demand[expert] = 1;
     }
 
     // plan every slot the layer needs before reading, so a failed read or upload changes nothing
@@ -245,17 +256,17 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
     std::vector<int32_t> target;
     for (size_t index = 0; index < uniq.size(); ++index) {
         const int32_t expert = uniq[index];
-        const int32_t resident = pimpl->expert_slot[expert];
-        if (resident >= 0) {
+        const int32_t slot = resident[expert];
+        if (slot >= 0) {
             ++pimpl->stats.hits;
-            pimpl->selection.slots[index] = resident;
+            pimpl->selection.slots[index] = slot;
             continue;
         }
         ++pimpl->stats.misses;
-        const int32_t slot = take_slot();
+        const int32_t fresh = take_slot(demand);
         miss.push_back(expert);
-        target.push_back(slot);
-        pimpl->selection.slots[index] = slot;
+        target.push_back(fresh);
+        pimpl->selection.slots[index] = fresh;
     }
     if (miss.empty()) {
         ++pimpl->stats.unchanged;
@@ -284,12 +295,19 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
     // the slots hold their new records, so the map can follow them
     for (size_t index = 0; index < miss.size(); ++index) {
         const int32_t slot = target[index];
-        const int32_t replaced = slot_expert[slot];
-        if (replaced >= 0) {
-            pimpl->expert_slot[replaced] = -1;
+        const int32_t old_layer  = pimpl->slot_layer[slot];
+        const int32_t old_expert = pimpl->slot_expert[slot];
+        if (old_expert >= 0) {
+            const auto victim = pimpl->expert_slot.find(old_layer);
+            if (victim != pimpl->expert_slot.end() && victim->second[old_expert] == slot) {
+                victim->second[old_expert] = -1;
+            }
+            ++pimpl->stats.evictions;
+            ++pimpl->step_evicted;
         }
-        slot_expert[slot] = miss[index];
-        pimpl->expert_slot[miss[index]] = slot;
+        pimpl->slot_layer[slot]  = layer;
+        pimpl->slot_expert[slot] = miss[index];
+        resident[miss[index]]    = slot;
     }
     std::copy(pimpl->selection.slots.begin(), pimpl->selection.slots.end(), output);
 }

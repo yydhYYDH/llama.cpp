@@ -16,6 +16,8 @@ struct llama_moe_tiled_bank_stats {
     size_t bytes_read = 0;
     // calls that left the bank unchanged, they cost no upload and no DSP flush
     size_t unchanged  = 0;
+    // slots overwritten by the record of another pair
+    size_t evictions  = 0;
 };
 
 struct llama_moe_tiled_selection {
@@ -30,17 +32,20 @@ private:
 
 // Synchronous demand supply. Equal tensor families and geometries share a bank across layers.
 //
-// An expert stays resident in its slot across steps, so a hit needs no record read.
+// A pair stays resident in its slot across steps, so a hit needs no record read.
 // Invariants:
-// - INV-A: one slot holds one expert, and one expert occupies one slot.
-// - INV-B: a slot is replaced only after every MoE layer of the step has run prepare.
-//   Inside a step the layers may come in any split order, so the demand seen so far
-//   is what protects a slot; an expert the step already demanded is never replaced.
-// - INV-C: once prepare returns, a slot holds the whole record of its expert.
-//   Otherwise prepare throws and the slot map is unchanged.
+// - INV-A: a slot holds the record of one (layer, expert) pair, and a pair occupies one
+//   slot. The shard is per layer, so the same expert id of two layers is different
+//   bytes; keying the bank by expert alone would serve one layer the weights of another.
+// - INV-B: within one prepare, a slot this layer was already given is never taken for
+//   another expert of the same call. Across layers nothing is protected: supply runs for
+//   one layer right before that layer computes, and every upload waits for the DSP to go
+//   idle, so another layer may reuse the slot.
+// - INV-C: once prepare returns, a slot holds the whole record of its pair. Otherwise
+//   prepare throws and the slot map is unchanged.
 //
-// begin_step opens a step: every layer of one ubatch must call prepare between two
-// begin_step calls, and a slot may be replaced only then.
+// A bank smaller than the demand of one layer cannot supply it and prepare throws,
+// because no slot could survive the call.
 class llama_moe_tiled_bank {
 public:
     // io_threads > 0 starts that many workers per shard pass; only useful when the shard is read with direct I/O
@@ -52,7 +57,7 @@ public:
     size_t memory_size() const;
     const llama_moe_tiled_bank_stats & stats() const;
 
-    // Call once before the layers of a ubatch. prepare needs it to reset the step demand.
+    // Call once before the layers of a ubatch. It only resets the per-step counters.
     void begin_step();
 
     // Call serially between router completion and expert graph submission.
