@@ -79,7 +79,22 @@ difference would be. Every t/s number in this note is only comparable at
 the same page cache state: this pack is 15.7 GB on a 15.6 GB phone, so a cold run
 of any configuration can read 1.0-1.4 t/s at unchanged counters.
 
-Recommendation: close the per layer backing work (U6/W5) with no code. Do not
-plan capacity work around an address window. The remaining throughput work is the
-decode pipeline, and any official-engine comparison must be measured with both
-engines in the same page cache state.
+Recommendation for capacity: close the per layer backing work (U6/W5) with no
+code. Do not plan capacity work around an address window.
+
+## Update: the per layer arena is a speed lever, not a capacity lever
+
+A later measurement changes which part of this conclusion matters. At matched
+page cache state and N=64, the official engine's per layer decode arena (80 slots
+per layer, 40 arenas) runs at 10.5 t/s at our batch shape against our 5.05 t/s
+shared 3200 slot bank, while the two engines' shared bank paths are equal (4.65
+against 5.05). So the arena buys about 2.08x in step time at the same hit rate
+level, and prefetch adds about 1.39x on top (see
+[moe-official-comparison](moe-official-comparison.md)).
+
+That does not make per layer backing necessary for capacity: 3200 shared slots
+still reach 81.0% without one. It makes the per layer arena the leading candidate
+for the remaining throughput gap, for a different reason: writing a layer arena
+that the DSP is not currently reading may avoid the per layer `flush_sync` that
+the shared bank needs. That mechanism is a hypothesis until the step profile
+confirms it; if it does, the next work item is the arena, not a bigger bank.
