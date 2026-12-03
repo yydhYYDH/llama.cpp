@@ -448,6 +448,18 @@ llama_context::llama_context(
         }
     }
 
+    {
+        const char * LLAMA_MOE_PREDICT_DEPTH = getenv("LLAMA_MOE_PREDICT_DEPTH");
+        cparams.moe_predict_depth = LLAMA_MOE_PREDICT_DEPTH ? atoi(LLAMA_MOE_PREDICT_DEPTH) : 0;
+        if (cparams.moe_predict_depth < 0 || cparams.moe_predict_depth > 8) {
+            throw std::runtime_error("LLAMA_MOE_PREDICT_DEPTH must be in the range 0..8");
+        }
+
+        if (cparams.moe_predict_depth > 0) {
+            LLAMA_LOG_INFO("%s: cross-layer expert prediction, depth = %d\n", __func__, cparams.moe_predict_depth);
+        }
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
@@ -703,6 +715,12 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+
+    if (moe_predict_n_read > 0) {
+        const double hit_rate = moe_predict_n_ids > 0 ? 100.0*moe_predict_n_matched/moe_predict_n_ids : 0.0;
+        LLAMA_LOG_INFO("%s: MoE prediction: %" PRId64 " predictions, %" PRId64 " ids, %" PRId64 " matched (%.2f%%), %" PRId64 " late\n",
+                __func__, moe_predict_n_read, moe_predict_n_ids, moe_predict_n_matched, hit_rate, moe_predict_n_late);
+    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -2971,6 +2989,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // each prediction adds a router matmul and the selection chain, up to n_layer layers per depth step
+    if (cparams.moe_predict_depth > 0) {
+        res += 32u*model.hparams.n_layer_all*(uint32_t) cparams.moe_predict_depth;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3147,9 +3170,19 @@ ggml_status llama_context::sched_supply_experts(ggml_backend_t backend, ggml_cgr
         return GGML_STATUS_SUCCESS;
     }
 
-    const auto & markers = ctx->get_gf_res_prev()->moe_slot_ids;
+    const auto * res = ctx->get_gf_res_prev();
+    const auto & markers     = res->moe_slot_ids;
+    const auto & predictions = res->moe_predict_ids;
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto * tensor = ggml_graph_node(graph, i);
+
+        const auto prediction = predictions.find(tensor);
+        if (prediction != predictions.end()) {
+            ggml_backend_synchronize(backend);
+            ctx->moe_predict_read(prediction->second, tensor);
+            continue;
+        }
+
         const auto marker = markers.find(tensor);
         if (marker == markers.end()) {
             continue;
@@ -3161,6 +3194,7 @@ ggml_status llama_context::sched_supply_experts(ggml_backend_t backend, ggml_cgr
             ctx->moe_route_ids.resize(count);
             ctx->moe_route_slots.resize(count);
             ggml_backend_tensor_get(tensor, ctx->moe_route_ids.data(), 0, ggml_nbytes(tensor));
+            ctx->moe_predict_match(marker->second);
             ctx->moe_tiled_bank->prepare(marker->second, ctx->moe_route_ids.data(), ctx->moe_route_slots.data(), count);
             ggml_backend_tensor_set(tensor, ctx->moe_route_slots.data(), 0, ggml_nbytes(tensor));
         } catch (const std::exception & e) {
@@ -3170,6 +3204,43 @@ ggml_status llama_context::sched_supply_experts(ggml_backend_t backend, ggml_cgr
         }
     }
     return GGML_STATUS_SUCCESS;
+}
+
+void llama_context::moe_predict_begin() {
+    ++moe_predict_epoch;
+    moe_predict_pending.clear();
+}
+
+void llama_context::moe_predict_read(int32_t layer, ggml_tensor * tensor) {
+    if (moe_predict_supplied[layer] == moe_predict_epoch) {
+        ++moe_predict_n_late;
+        return;
+    }
+
+    const size_t count = ggml_nelements(tensor);
+    std::vector<int32_t> & ids = moe_predict_pending[layer];
+    ids.resize(count);
+    ggml_backend_tensor_get(tensor, ids.data(), 0, ggml_nbytes(tensor));
+    ++moe_predict_n_read;
+    moe_predict_n_ids += count;
+}
+
+void llama_context::moe_predict_match(int32_t layer) {
+    // remember the supply, a prediction that arrives afterwards counts as late
+    moe_predict_supplied[layer] = moe_predict_epoch;
+
+    const auto it = moe_predict_pending.find(layer);
+    if (it == moe_predict_pending.end()) {
+        return;
+    }
+
+    for (int32_t id : it->second) {
+        if (std::find(moe_route_ids.begin(), moe_route_ids.end(), id) != moe_route_ids.end()) {
+            ++moe_predict_n_matched;
+        }
+    }
+
+    moe_predict_pending.erase(it);
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
@@ -3194,6 +3265,9 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    // the graph is reused across steps, so the prediction state restarts at every run
+    moe_predict_begin();
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 

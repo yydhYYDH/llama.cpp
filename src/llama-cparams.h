@@ -54,6 +54,7 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    int32_t moe_predict_depth; // cross-layer expert prediction depth, 0 disables it
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;

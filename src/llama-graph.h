@@ -1065,6 +1065,9 @@ public:
     std::vector<ggml_tensor *> t_moe_ids;
     std::map<const ggml_tensor *, int> moe_slot_ids;
 
+    // predicted router ids, the value is the target layer
+    std::map<const ggml_tensor *, int32_t> moe_predict_ids;
+
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 
@@ -1109,6 +1112,43 @@ struct llm_graph_amax_src1 {
     ggml_tensor * res;     // cur rescaled
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
+
+// tags the tensors of the router path, unused when the path runs only to predict the ids
+using llm_graph_moe_tag = std::function<void(ggml_tensor * cur, const char * name)>;
+
+struct llm_graph_moe_select {
+    ggml_tensor * probs;            // gating output, no selection bias, for the expert weights
+    ggml_tensor * selection_probs;  // after the selection bias and the expert-group mask
+    ggml_tensor * selected_experts; // [n_expert_used, n_tokens]
+};
+
+// gating, selection bias, arch special cases and the expert-group mask, then the top-k router ids
+llm_graph_moe_select llm_graph_build_moe_select(
+        ggml_context   * ctx0,
+        ggml_tensor    * logits,
+        ggml_tensor    * exp_probs_b,
+        ggml_tensor    * selected_experts_in,
+             llm_arch    arch,
+               int64_t   n_expert,
+               int64_t   n_expert_used,
+               int64_t   n_tokens,
+               int64_t   n_expert_groups,
+               int64_t   n_group_used,
+llama_expert_gating_func_type gating_op,
+    const llm_graph_moe_tag * tag);
+
+// predicted ids of a layer, contiguous with the same shape as the real selection
+ggml_tensor * llm_graph_build_moe_predict(
+        ggml_context   * ctx0,
+        ggml_tensor    * logits,
+        ggml_tensor    * exp_probs_b,
+             llm_arch    arch,
+               int64_t   n_expert,
+               int64_t   n_expert_used,
+               int64_t   n_tokens,
+               int64_t   n_expert_groups,
+               int64_t   n_group_used,
+llama_expert_gating_func_type gating_op);
 
 struct llm_graph_context {
     const llama_model & model;
@@ -1272,6 +1312,18 @@ struct llm_graph_context {
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
                      int   il) const;
+
+    // router selection of one layer, also runs to predict the ids of a later layer
+    llm_graph_moe_select build_moe_select(
+             ggml_tensor * logits,
+             ggml_tensor * exp_probs_b,
+             ggml_tensor * selected_experts_in,
+                 int64_t   n_expert,
+                 int64_t   n_expert_used,
+                 int64_t   n_tokens,
+        llama_expert_gating_func_type gating_op,
+                     int   il,
+                    bool   tag) const;
 
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
