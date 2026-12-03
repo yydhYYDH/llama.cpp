@@ -92,6 +92,45 @@ To generate an installable "package" simply use cmake --install:
 ...
 ```
 
+### Build without Docker
+
+The presets only need `ANDROID_NDK_ROOT`, `HEXAGON_SDK_ROOT` and `HEXAGON_TOOLS_ROOT`. Point them at a local
+installation and build on the host directly:
+
+```bash
+~/src/llama.cpp$ export ANDROID_NDK_ROOT=/path/to/android-ndk
+~/src/llama.cpp$ export HEXAGON_SDK_ROOT=/path/to/hexagon/SDK
+~/src/llama.cpp$ export HEXAGON_TOOLS_ROOT=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/<version>
+
+~/src/llama.cpp$ cp docs/backend/snapdragon/CMakeUserPresets.json .
+~/src/llama.cpp$ cmake --preset arm64-android-snapdragon-release -B build-android
+~/src/llama.cpp$ cmake --build build-android -j $(nproc)
+```
+
+`scripts/snapdragon/build.py --no-docker` wraps the same steps and adds `--push`.
+
+The HTP skels are not signed on Linux or Android builds. `GGML_HEXAGON_HTP_CERT` only applies to the Windows
+installation branch, so no certificate is needed to produce a working `libggml-htp-v*.so`.
+
+#### Hosts with an older NDK or without an OpenCL SDK
+
+The preset targets `android-34` and enables `GGML_OPENCL`. Both settings come from the Docker toolchain image,
+which ships NDK r28b and an OpenCL SDK. A host with a different setup needs two overrides:
+
+```
+$ cmake --preset arm64-android-snapdragon-release -B build-android \
+      -DANDROID_PLATFORM=android-33 -DGGML_OPENCL=OFF
+```
+
+* `ANDROID_PLATFORM=android-33`: NDK r25 and older refuse `android-34` with
+`android-34 is above the maximum supported version 33`. This is a toolchain limit, not a project requirement.
+Keep the default on a current NDK.
+* `GGML_OPENCL=OFF`: required when no OpenCL SDK is installed, since the preset enables the OpenCL backend.
+This drops the Adreno GPU backend and leaves CPU and Hexagon.
+
+Neither override changes the compile flags in the preset (`-march=armv8.7a+fp16+dotprod+i8mm`, `-ffp-model=fast`,
+`-flto`), so the Hexagon code is built exactly as in the container.
+
 ## How to Install
 
 ### Android
@@ -198,6 +237,21 @@ MUL_MAT(type_a=q4_0,type_b=f32,m=16,n=2,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],v=
 MUL_MAT(type_a=q4_0,type_b=f32,m=16,n=3,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],v=0,o=1): OK
 ```
 
+Expert slot upload and `MUL_MAT_ID` on the device, from a build configured with `-DGGML_BACKEND_DL=ON`:
+
+```bash
+~/src/llama.cpp$ adb push build-android/bin/. /data/local/tmp/llama.cpp/bin/
+~/src/llama.cpp$ adb shell "cd /data/local/tmp/llama.cpp && \
+      LD_LIBRARY_PATH=./bin GGML_HEXAGON_LIBHTP_DIR=/data/local/tmp/lib \
+      ./bin/test-hexagon-expert-upload ./bin/libggml-hexagon.so --compute"
+q2_K: 2688 bytes/slot, upload and MUL_MAT_ID OK
+q3_K: 4096 bytes/slot, upload and MUL_MAT_ID OK
+```
+
+The test builds its own quantized tiles, so it needs no model or expert pack. Pass `--compute` to run the
+`MUL_MAT_ID` step on the NPU; without it only the upload path runs. It takes the loaded `libggml-hexagon.so` as its
+only argument.
+
 Llama benchmark:
 
 ```
@@ -214,6 +268,53 @@ ggml-hex: new session: HTP0 : session-id 0 domain-id 3 uri file:///libggml-htp-v
 ```
 
 For MobiInfer text generation comparisons, see the [CLI baseline and result validator](mobiinfer-cli-baseline.md).
+
+## Device Differences
+
+### HTP library search path
+
+`GGML_HEXAGON_LIBHTP_DIR` tells the backend where to find `libggml-htp-v<arch>.so`. Some SoCs expose the NPU through
+a single named FastRPC domain instead of the static `cdsp:3` domain. On those devices the backend loads the skel
+through the DSP search path, and that path must be short.
+
+Point the variable at a shallow directory such as `/data/local/tmp/lib` on those devices. A deeper directory makes the
+session open fail with `error 0x80000600` when the backend tries the absolute path, and the process aborts. Deploy the
+skels to `/data/local/tmp/lib` and pass `--hex-libhtp-dir /data/local/tmp/lib` to `run.py`.
+
+Confirm the domain in the startup log. A static CDSP device prints `domain=cdsp:3`; a device with a named NPU domain
+prints `domain=nsp<id>:<id>`. Both are correct, this is a device topology difference rather than a backend fault.
+
+### Transient session failures
+
+The NPU can reject a new session right after a large `adb push` or a heavy run, reporting `open_shell failed for
+domain 3` and then `user err 0x80000600` before aborting. Open sessions recover within a few seconds, and the same
+command then passes. Wait about ten seconds after deploying files, then retry once before treating a failure as a
+regression. A failure that repeats on every attempt is real.
+
+## Throughput Baseline
+
+These numbers only check that the HTP path is healthy on a given device. They use a dense 0.5B model, so they do not
+describe MoE expert supply and must not be used as a MoE performance baseline. Establish a new baseline per MoE model.
+
+```bash
+# sun: skels sit next to the binaries
+~/src/llama.cpp$ ./scripts/snapdragon/run.py --target android:<serial> --devices HTP0 \
+      -- llama-bench -m <model.gguf> -p 32 -n 8 -r 2
+
+# canoe: point at the shallow skel directory
+~/src/llama.cpp$ ./scripts/snapdragon/run.py --target android:<serial> --devices HTP0 \
+      --hex-libhtp-dir /data/local/tmp/lib -- llama-bench -m <model.gguf> -p 64 -n 4 -r 2
+```
+
+| SoC | HTP arch | Test | Throughput |
+| --- | --- | --- | --- |
+| `canoe`, SM8850 | v81 | `pp64` | ~5157 t/s |
+| `canoe`, SM8850 | v81 | `tg` | ~146 t/s |
+| `sun`, SM8750 | v79 | `pp32` | ~2065 t/s |
+| `sun`, SM8750 | v79 | `tg` | ~116 t/s |
+
+All rows use `qwen2.5-0.5b-q4km.gguf` (630M params, 462.96 MiB). `pp128` aborts on `canoe`; keep prompt sizes at 64 or
+below there. Use `-r` of at least 2 and report the standard deviation, a single repetition is not a usable measurement.
 
 ## Multi-Device Execution Modes
 
