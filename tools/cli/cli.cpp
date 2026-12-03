@@ -74,8 +74,15 @@ int llama_cli(int argc, char ** argv) {
         const bool speculative = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
                 [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
         if (!params.server_base.empty() || params.n_parallel != 1 || params.moe_cache_size ||
-                params.load_mtp || params.speculative.has_dft() || params.speculative.has_synth() || speculative) {
-            fprintf(stderr, "external MoE experts require local single-sequence inference without speculative decoding or the GGUF MoE cache\n");
+                params.load_mtp || params.speculative.has_dft() || params.speculative.has_synth()) {
+            fprintf(stderr, "external MoE experts require local single-sequence inference without the GGUF MoE cache\n");
+            return 1;
+        }
+        // a speculative step verifies the draft tokens in one ubatch, and the bank caps the
+        // ubatch at slots / top-k, so the default bank of top-k slots cannot hold that batch
+        if (speculative && params.moe_slot_bank == 0) {
+            fprintf(stderr, "speculative decoding with external MoE experts needs --moe-slot-bank of at least "
+                    "top-k * (n_max + 1); the default bank of top-k slots holds one row per layer\n");
             return 1;
         }
         if (params.fit_params_print) {
