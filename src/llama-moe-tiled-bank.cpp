@@ -120,6 +120,22 @@ struct llama_moe_tiled_bank::impl {
             tensors.emplace(name, binding{entry, bank, span.first, span.second});
             layers[entry.layer][entry.path].push_back(name);
         }
+
+        // a resident slot serves every layer, so the record of an expert must sit at its own position
+        for (const auto & [layer_id, paths] : layers) {
+            const auto * order = manifest.expert_order(layer_id);
+            if (!order) {
+                continue;
+            }
+            for (int32_t expert = 0; expert < n_expert; ++expert) {
+                if ((*order)[expert] != expert) {
+                    throw std::runtime_error("external MoE bank needs an identity expert order");
+                }
+            }
+        }
+        slot_expert.assign(n_slots, -1);
+        expert_slot.assign(n_expert, -1);
+        step_demand.assign(n_expert, 0);
     }
 
     ggml_backend_dev_t dev;
@@ -136,6 +152,16 @@ struct llama_moe_tiled_bank::impl {
     llama_moe_tiled_selection selection;
     std::vector<std::vector<uint8_t>> records;
     size_t io_threads = 0;
+
+    // resident expert of each slot, -1 when the slot holds nothing
+    std::vector<int32_t> slot_expert;
+    // bank slot of each expert, -1 when the expert is not resident
+    std::vector<int32_t> expert_slot;
+    // experts the layers of the current step have demanded so far
+    std::vector<uint8_t> step_demand;
+    // slot taken by the next miss, the slots are reused in turn
+    int32_t next_slot = 0;
+    llama_moe_tiled_bank_stats stats;
 };
 
 llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
@@ -167,6 +193,14 @@ size_t llama_moe_tiled_bank::memory_size() const {
     return pimpl->size;
 }
 
+const llama_moe_tiled_bank_stats & llama_moe_tiled_bank::stats() const {
+    return pimpl->stats;
+}
+
+void llama_moe_tiled_bank::begin_step() {
+    std::fill(pimpl->step_demand.begin(), pimpl->step_demand.end(), 0);
+}
+
 void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t * output, size_t count) {
     if ((!input && count) || (!output && count) || count > std::numeric_limits<size_t>::max() / sizeof(int32_t)) {
         throw std::invalid_argument("invalid external MoE demand buffer");
@@ -181,23 +215,81 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
     if (found == pimpl->layers.end()) {
         throw std::out_of_range("external MoE demand layer is absent from the manifest");
     }
+
     pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_slots);
+    const auto & uniq = pimpl->selection.experts;
+    auto & slot_expert = pimpl->slot_expert;
+
+    // a slot is free when this call has not taken it and this step does not need its expert.
+    // The scan is linear; an eviction policy brings its own indexes.
+    std::vector<uint8_t> taken(pimpl->n_slots, 0);
+    auto take_slot = [&]() {
+        for (int32_t step = 0; step < pimpl->n_slots; ++step) {
+            const int32_t slot = (pimpl->next_slot + step) % pimpl->n_slots;
+            if (!taken[slot] && (slot_expert[slot] < 0 || !pimpl->step_demand[slot_expert[slot]])) {
+                taken[slot] = 1;
+                pimpl->next_slot = (slot + 1) % pimpl->n_slots;
+                return slot;
+            }
+        }
+        throw std::runtime_error("external MoE bank has no slot the current step can spare");
+    };
+
+    // mark the whole demand first, so a hit is never evicted to make room for a miss
+    for (const int32_t expert : uniq) {
+        pimpl->step_demand[expert] = 1;
+    }
+
+    // plan every slot the layer needs before reading, so a failed read or upload changes nothing
+    std::vector<int32_t> miss;
+    std::vector<int32_t> target;
+    for (size_t index = 0; index < uniq.size(); ++index) {
+        const int32_t expert = uniq[index];
+        const int32_t resident = pimpl->expert_slot[expert];
+        if (resident >= 0) {
+            ++pimpl->stats.hits;
+            pimpl->selection.slots[index] = resident;
+            continue;
+        }
+        ++pimpl->stats.misses;
+        const int32_t slot = take_slot();
+        miss.push_back(expert);
+        target.push_back(slot);
+        pimpl->selection.slots[index] = slot;
+    }
+    if (miss.empty()) {
+        ++pimpl->stats.unchanged;
+    }
 
     // read every record of the layer before uploading, so the reads of one shard share one pass
-    const auto & uniq = pimpl->selection.experts;
     for (const auto & [path, names] : found->second) {
+        if (miss.empty()) {
+            continue;
+        }
         pimpl->records.clear();
-        pimpl->reader->read_records(names.front(), uniq, pimpl->io_threads, pimpl->records);
-        for (size_t slot = 0; slot < uniq.size(); ++slot) {
-            const auto & record = pimpl->records[slot];
+        pimpl->reader->read_records(names.front(), miss, pimpl->io_threads, pimpl->records);
+        for (size_t index = 0; index < miss.size(); ++index) {
+            const auto & record = pimpl->records[index];
             for (const auto & name : names) {
                 const auto & binding = pimpl->tensors.at(name);
                 if (binding.offset > record.size() || binding.size > record.size() - binding.offset ||
-                        !pimpl->upload(binding.bank, slot, record.data() + binding.offset, binding.size)) {
+                        !pimpl->upload(binding.bank, target[index], record.data() + binding.offset, binding.size)) {
                     throw std::runtime_error("failed to upload external MoE expert tensor: " + name);
                 }
             }
+            pimpl->stats.bytes_read += record.size();
         }
+    }
+
+    // the slots hold their new records, so the map can follow them
+    for (size_t index = 0; index < miss.size(); ++index) {
+        const int32_t slot = target[index];
+        const int32_t replaced = slot_expert[slot];
+        if (replaced >= 0) {
+            pimpl->expert_slot[replaced] = -1;
+        }
+        slot_expert[slot] = miss[index];
+        pimpl->expert_slot[miss[index]] = slot;
     }
     std::copy(pimpl->selection.slots.begin(), pimpl->selection.slots.end(), output);
 }
