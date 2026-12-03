@@ -199,6 +199,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-moe-experts-read-records.cpp LABEL behavior LINK llama vendor::nlohmann)
     # not a ctest test, run it to compare the expert read paths
     llama_build(bench-moe-expert-io.cpp LINK llama vendor::nlohmann)
+    # not a ctest test, run it to measure the resident bank hit rate and bytes read
+    llama_build(bench-moe-residency.cpp LINK llama vendor::nlohmann)
+    target_include_directories(bench-moe-residency PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-moe-tiled-bank.cpp LABEL behavior LINK llama vendor::nlohmann)
     target_include_directories(test-moe-tiled-bank PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-moe-prediction.cpp LABEL behavior LINK llama)
