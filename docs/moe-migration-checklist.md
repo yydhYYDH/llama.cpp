@@ -65,6 +65,27 @@ The parallel work is split so write scopes do not overlap, one git worktree per
 row, and rows that depend on each other are ordered by the task board rather
 than by conversation.
 
+4. A throughput number is only comparable at the same page cache state. Measured
+   on this device: 1024 slots right after the phone sat idle reads 1.04 tok/s,
+   the same configuration warm reads 5.2 tok/s, and the bank counters are
+   identical in both runs (14922 hits, 12118 misses, 19059965952 bytes). The
+   pack is 15.7 GB on a phone with 15 GB of RAM, so the answer to "was it in
+   cache" dominates every other variable. A measurement that does not say which
+   state it was taken in does not say anything.
+5. Counter based measurements survive that problem, wall clock throughput does
+   not. hits, misses and bytes_read are deterministic and reproducible across
+   runs, so use them to compare configurations, and use a time based number only
+   when the cache state is controlled and stated.
+
+Three architectural conclusions in this work were wrong for exactly that reason,
+all of them measurement errors rather than code errors: "the bank tops out at
+1024 slots and 55% hit rate" (a 3200 slot bank reached 81%), "1600 slots
+collapses past the HTP address window" (a cold cache artifact), and "the
+remaining 2x is the per layer DSP drain" (the two numbers being compared were
+taken in unknown cache states). The first two were caught by a reproducibility
+check against recorded counters, the third by a cold against warm control at
+fixed bank state.
+
 ## Rules
 
 1. A row is only `[x]` when it has a commit, a test or benchmark, and a device or host number. A row that turned out to be unnecessary is struck through with the evidence, not silently dropped.
