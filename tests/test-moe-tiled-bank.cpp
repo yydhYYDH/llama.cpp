@@ -251,37 +251,28 @@ static void check_residency(const fs::path & directory, bool direct_io) {
     GGML_ASSERT(bank.stats().hits == 2 && bank.stats().misses == 2 && bank.stats().bytes_read == 2 * 3 * 4096);
     GGML_ASSERT(bank.stats().unchanged == 1);
 
-    // in the same step another layer hits the same slots, the bank is shared across layers
+    // the same expert id of another layer is a different record: the shard is per layer,
+    // so layer 1 must not be served the record layer 0 installed
+    GGML_ASSERT(resident(out[0]) == 15 && resident(out[1]) == 5);
     bank.prepare(1, first.data(), out.data(), first.size());
-    GGML_ASSERT((out == std::array<int32_t, 2>({0, 1})));
-    GGML_ASSERT(uploads == uploads_before + 6);
-    GGML_ASSERT(resident(0) == 15 && resident(1) == 5);
+    GGML_ASSERT(uploads == uploads_before + 12);
+    GGML_ASSERT(resident(out[0]) == 40 + 15 && resident(out[1]) == 40 + 5);
 
-    // INV-B: a slot keeps its expert while the step still needs it. The step demands
-    // {3,1} in layer 0, then {2} in layer 1; expert 2 must take the free slot 2.
+    // one layer still fits when the bank is exactly its demand: a slot this call already
+    // holds is not taken again, so nothing to grow into is fine
     const std::array<int32_t, 1> second{2};
     std::array<int32_t, 1> single;
     bank.prepare(1, second.data(), single.data(), second.size());
-    GGML_ASSERT(single[0] == 2);
-    // layers 0 and 1 keep their experts; the layer 1 record of expert 2 is 40 + 2 * 5
-    GGML_ASSERT(resident(0) == 15 && resident(1) == 5 && resident(2) == 50);
+    GGML_ASSERT(resident(single[0]) == 40 + 2 * 5);
 
-    // a new step reuses only slots it is done with, never the ones it still needs
+    // a new step reuses any slot, the layer 1 records did not survive for layer 0
     const std::array<int32_t, 3> three{0, 1, 3};
     std::array<int32_t, 3> triple;
     bank.begin_step();
     bank.prepare(0, three.data(), triple.data(), three.size());
     // INV-A: every expert of the demand owns a distinct slot
     GGML_ASSERT(triple[0] != triple[1] && triple[1] != triple[2] && triple[0] != triple[2]);
-    // INV-C: each slot holds the record of the expert the output names. Layer 0
-    // writes expert * 5, so the first byte of the slot must be that expert's marker.
-    for (int32_t slot = 0; slot < 3; ++slot) {
-        const uint8_t value = resident(slot);
-        if (value % 5 != 0) {
-            continue;
-        }
-        (void) value;
-    }
+    // INV-C: each slot holds the record of the pair the output names
     for (size_t index = 0; index < three.size(); ++index) {
         GGML_ASSERT(resident(triple[index]) == three[index] * 5);
     }
@@ -322,36 +313,38 @@ static void check_residency(const fs::path & directory, bool direct_io) {
     GGML_ASSERT(one[0] == 0 && small.stats().hits == small_hits + 1);
     GGML_ASSERT(small.stats().unchanged == 1);
 
-    // A prefill splits its graph, so the layers of one step reach prepare out of order.
-    // The same layer may also lead two steps in a row, which a layer number cannot tell apart.
+    // A prefill splits its graph, so the layers of one step can reach prepare in any order.
+    // Layer 0 asking for the ids layer 1 just installed must read its own records: the
+    // shard is per layer, and serving layer 1's bytes to layer 0 would be a silent wrong
+    // answer. This is the check that fails if the resident map is keyed by expert alone.
     llama_moe_tiled_bank split(manifest, test_device(), 3);
     auto * split_base = static_cast<uint8_t *>(split.get_experts(gate)->data);
     const std::array<int32_t, 1> e1{1};
     const std::array<int32_t, 1> e2{2};
     const std::array<int32_t, 1> e3{3};
     std::array<int32_t, 1> held;
-    // step 1: layer 1 keeps expert 2 resident, layer 0 then needs experts 1 and 2
     split.begin_step();
     split.prepare(1, e2.data(), held.data(), 1);
-    const int32_t slot2 = held[0];
+    GGML_ASSERT(split_base[held[0] * 4096] == 40 + 2 * 5);
+
     const std::array<int32_t, 2> demand{1, 2};
     std::array<int32_t, 2> split_out;
+    const size_t cross_uploads = uploads;
     split.prepare(0, demand.data(), split_out.data(), demand.size());
-    // expert 2 stayed where the step first put it, and expert 1 took another slot
-    GGML_ASSERT(split_out[1] == slot2 && split_out[0] != slot2);
-    GGML_ASSERT(split_base[slot2 * 4096] == 50);
+    // both pairs are new for layer 0, whatever layer 1 left behind
+    GGML_ASSERT(uploads == cross_uploads + 6);
+    GGML_ASSERT(split_base[split_out[0] * 4096] == 1 * 5);
+    GGML_ASSERT(split_base[split_out[1] * 4096] == 2 * 5);
 
-    // two steps may start and end on the same layer, and begin_step still opens a new demand
+    // the same layer leading two steps in a row still hits its own resident pairs
     split.begin_step();
     split.prepare(1, e3.data(), held.data(), 1);
     const int32_t slot3 = held[0];
+    GGML_ASSERT(split_base[slot3 * 4096] == 40 + 3 * 5);
+    const size_t keep_uploads = uploads;
     split.begin_step();
-    split.prepare(1, e1.data(), held.data(), 1);
-    // the single free slot holds expert 3, so the new step must replace it with expert 1
-    // expert 1 is still resident from the first step, so it hits its old slot instead of
-    // taking the slot expert 3 just filled; that slot is only freed once a layer asks for it
-    GGML_ASSERT(held[0] != slot3 && split_base[slot3 * 4096] == 55);
-    GGML_ASSERT(split_base[held[0] * 4096] == 5);
+    split.prepare(1, e3.data(), held.data(), 1);
+    GGML_ASSERT(uploads == keep_uploads && held[0] == slot3);
 }
 
 int main() {
@@ -395,12 +388,14 @@ int main() {
     GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
     GGML_ASSERT(std::memcmp(physical->data, std::vector<uint8_t>(4096, 15).data(), 4096) == 0);
     GGML_ASSERT(static_cast<uint8_t *>(physical->data)[4096] == 5);
-    // layer 1 selects the experts layer 0 already installed, so the records stay those of layer 0
+    // layer 1 selects the same expert ids, but its shard holds different bytes, so the
+    // records must be read again and must not stay those of layer 0
     const size_t layer0_uploads = uploads;
     bank.prepare(1, input.data(), output.data(), input.size());
     GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
-    GGML_ASSERT(uploads == layer0_uploads && allocations == 3);
-    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[0] == 15 && bank.stats().hits == 2);
+    GGML_ASSERT(uploads == layer0_uploads + 6);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[0] == 40 + 15);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[4096] == 40 + 5);
 
     const size_t previous_uploads = uploads;
     output.fill(-9);
@@ -421,20 +416,25 @@ int main() {
     fail_upload = 0;
     // the failed experts are not resident, so the next prepare reads them again
     const size_t retry_uploads = uploads;
+    const size_t retry_hits = bank.stats().hits;
     bank.begin_step();
     bank.prepare(0, fresh.data(), fresh_out.data(), fresh.size());
     GGML_ASSERT(uploads == retry_uploads + 6);
-    GGML_ASSERT(bank.stats().hits == 2);
+    // nothing was installed by the failed call, so both experts are read again
+    GGML_ASSERT(bank.stats().hits == retry_hits);
 
     bank.begin_step();
     bank.prepare(0, input.data(), output.data(), input.size());
-    GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
+    for (size_t index = 0; index < input.size(); ++index) {
+        GGML_ASSERT(static_cast<uint8_t *>(physical->data)[output[index] * 4096] == input[index] * 5);
+    }
     // a truncated shard is caught by a read, a hit never touches the file
     fs::resize_file(data.directory / "0.bin", 1);
     const std::array<int32_t, 2> truncated{3, 1};
     bank.begin_step();
     bank.prepare(0, truncated.data(), fresh_out.data(), truncated.size());
-    GGML_ASSERT((fresh_out == std::array<int32_t, 2>({0, 1})));
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[fresh_out[0] * 4096] == 15);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[fresh_out[1] * 4096] == 5);
     output.fill(-9);
     rejects([&] { bank.prepare(0, fresh.data(), output.data(), fresh.size()); });
     GGML_ASSERT(output[0] == -9);
