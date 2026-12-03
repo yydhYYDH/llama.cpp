@@ -91,6 +91,17 @@ A zero-change node ships no before/after. It closes on decisive evidence plus a
 green device gate (`test-backend-ops MUL_MAT` 1965/1965, `test-hexagon-expert-upload
 --compute`). Fabricating a comparison would be worse than having none.
 
+**H3 closed with no work.** Comparing the static function sets of the two
+`htp-fusion.cpp` files: moe-exp has exactly one fusion this fork lacks,
+`fuse_mul_mat_id_slab_nx`, which needs the slab mechanism of the elastic window
+that this migration does not bring over. This fork has nine the other tree does
+not: `fuse_mul_mat_nx_glu` and its helpers, `fuse_scale_unary`, `fuse_unary_scale`,
+`htp_fuse_concat_ssm_conv`, `htp_fuse_gdn_state`, and the transpose and view
+helpers. Runtime confirms the fusion fires: 413 `MUL_MAT+ADD`, 343 `RMS_NORM+MUL`
+and 46 `MUL_MAT_NX_SWIGLU` in one run on canoe, the last being a fork-only fusion.
+
+So the fusion layer here is a superset for everything this migration touches.
+
 ## Experiment policy
 
 Every node ships a measurement, host or device:

@@ -319,16 +319,13 @@ a signal. A lock whose holder process is gone is stolen.
 
 | phone | serial | who | why |
 |---|---|---|---|
-| canoe | `10AG9L1QAA003LR` | MoE expert pack work | the only phone that holds the 15 GB tiled expert pack, and it has 10 GB free |
-| sun | `EP0110MZ0BB291368W` | everything else | 211 GB free, HTP v79 is enough for kernel and fusion checks |
+| canoe | `10AG9L1QAA003LR` | expert residency and eviction work | it holds the 15 GB tiled expert pack those experiments need, and only ~10 GB is free so the pack cannot be copied off |
+| sun | `EP0110MZ0BB291368W` | kernel, dispatch and fusion work | 211 GB free, and operator counts and kernel timing do not need a particular HTP arch |
 
-The split follows where the data lives, not the HTP version: the expert pack
-cannot be copied to the other phone, and the phone that holds it is nearly full.
-Borrow the other phone only by announcing it on the shared task first.
-
-After a `adb push`, wait 10 to 40 seconds before the first run: a push leaves
-the DSP in a state where the next session open fails with `0x80000600`. This is
-the transient failure described above, not a regression.
+The split follows the model assets, not the HTP version: a phone that holds a
+pack nobody can move stays with the work that needs it. Either phone can run a
+correctness gate. Take the one you were assigned for benchmarks, and only borrow
+the other after saying so on the task card.
 
 Before starting, also check for processes another agent started outside the lock:
 
