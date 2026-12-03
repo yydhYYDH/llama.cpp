@@ -1,11 +1,15 @@
 #include "llama-moe-tiled-bank.h"
 
+#include "llama-impl.h"
+#include "llama-moe-admission.h"
+#include "llama-moe-bank-evict.h"
 #include "llama-moe-experts.h"
 
 #include "ggml-cpp.h"
 #include "ggml-hexagon.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -51,7 +55,7 @@ struct llama_moe_tiled_bank::impl {
     impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
         dev(device), n_expert(manifest.expert_count()), n_slots(capacity), io_threads(io_threads) {
         if (!dev || manifest.layout() != llama_moe_experts_layout::hexagon_tiled ||
-                n_slots <= 0 || n_slots > n_expert) {
+                n_slots <= 0 || (int64_t) n_slots > (int64_t) n_expert * (int64_t) manifest.layer_count()) {
             throw std::invalid_argument("external MoE bank requires a tiled pack, device and valid capacity");
         }
         const auto registry = ggml_backend_dev_backend_reg(dev);
@@ -120,6 +124,27 @@ struct llama_moe_tiled_bank::impl {
             tensors.emplace(name, binding{entry, bank, span.first, span.second});
             layers[entry.layer][entry.path].push_back(name);
         }
+
+        // a resident slot serves every layer, so the record of an expert must sit at its own position
+        int32_t n_layer = 0;
+        for (const auto & [layer_id, paths] : layers) {
+            n_layer = std::max(n_layer, layer_id + 1);
+            const auto * order = manifest.expert_order(layer_id);
+            if (!order) {
+                continue;
+            }
+            for (int32_t expert = 0; expert < n_expert; ++expert) {
+                if ((*order)[expert] != expert) {
+                    throw std::runtime_error("external MoE bank needs an identity expert order");
+                }
+            }
+        }
+        // the layer ids of the pack index the resident pairs
+        const char * LLAMA_MOE_BANK_EVICT = getenv("LLAMA_MOE_BANK_EVICT");
+        evict_name = LLAMA_MOE_BANK_EVICT ? LLAMA_MOE_BANK_EVICT : "lru";
+        evict.init(n_slots, n_layer, n_expert, llama_moe_bank_policy_parse(evict_name));
+        demand.assign(n_expert, 0);
+        reserved.assign(n_slots, 0);
     }
 
     ggml_backend_dev_t dev;
@@ -136,10 +161,24 @@ struct llama_moe_tiled_bank::impl {
     llama_moe_tiled_selection selection;
     std::vector<std::vector<uint8_t>> records;
     size_t io_threads = 0;
+
+    // the record of every slot, one (layer, expert) pair per slot, and the victim order
+    llama_moe_bank_evict evict;
+    std::string evict_name;
+    // experts the layer of the current call needs
+    std::vector<uint8_t> demand;
+    // slots the current call has planned a miss into
+    std::vector<uint8_t> reserved;
+    llama_moe_tiled_bank_stats stats;
+    // counters of the current step, reset by begin_step
+    size_t step_evicted = 0;
 };
 
 llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
-    pimpl(std::make_unique<impl>(manifest, device, capacity, io_threads, direct_io)) {}
+    pimpl(std::make_unique<impl>(manifest, device, capacity, io_threads, direct_io)) {
+    LLAMA_LOG_INFO("%s: external MoE bank eviction policy %s, %d slots\n", __func__,
+            pimpl->evict_name.c_str(), pimpl->n_slots);
+}
 
 llama_moe_tiled_bank::~llama_moe_tiled_bank() = default;
 
@@ -167,6 +206,15 @@ size_t llama_moe_tiled_bank::memory_size() const {
     return pimpl->size;
 }
 
+const llama_moe_tiled_bank_stats & llama_moe_tiled_bank::stats() const {
+    return pimpl->stats;
+}
+
+void llama_moe_tiled_bank::begin_step() {
+    pimpl->step_evicted = 0;
+    pimpl->evict.tick();
+}
+
 void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t * output, size_t count) {
     if ((!input && count) || (!output && count) || count > std::numeric_limits<size_t>::max() / sizeof(int32_t)) {
         throw std::invalid_argument("invalid external MoE demand buffer");
@@ -181,23 +229,87 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
     if (found == pimpl->layers.end()) {
         throw std::out_of_range("external MoE demand layer is absent from the manifest");
     }
-    pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_slots);
+
+    pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_expert);
+    const auto & uniq = pimpl->selection.experts;
+
+    // supply runs for one layer right before that layer computes, and every upload waits for
+    // the DSP to go idle, so only this layer's demand has to survive: a slot may be reused
+    // for another layer as soon as this layer no longer needs it
+    std::fill(pimpl->demand.begin(), pimpl->demand.end(), 0);
+    std::fill(pimpl->reserved.begin(), pimpl->reserved.end(), 0);
+    int32_t held = 0;
+    for (const int32_t expert : uniq) {
+        pimpl->demand[expert] = 1;
+        pimpl->evict.use(layer, expert);
+        held += pimpl->evict.slot_of_pair(layer, expert) >= 0;
+    }
+
+    // decide before planning: a demand wider than the bank must not fail halfway through a plan
+    const int32_t resident = pimpl->evict.resident();
+    const auto decision = llama_moe_bank::decide_layer((int32_t) uniq.size(),
+            pimpl->n_slots - resident + held, resident - held);
+    pimpl->stats.union_max = std::max(pimpl->stats.union_max, uniq.size());
+    if (decision.v == llama_moe_bank::admit::reject) {
+        throw std::runtime_error("external MoE bank holds " + std::to_string(pimpl->n_slots) + " slots but layer " +
+                std::to_string(layer) + " selects " + std::to_string(uniq.size()) + " experts");
+    }
+
+    // plan every slot the layer needs before reading, so a failed read or upload changes nothing
+    std::vector<int32_t> miss;
+    std::vector<int32_t> target;
+    for (size_t index = 0; index < uniq.size(); ++index) {
+        const int32_t expert = uniq[index];
+        const int32_t slot = pimpl->evict.slot_of_pair(layer, expert);
+        if (slot >= 0) {
+            ++pimpl->stats.hits;
+            pimpl->selection.slots[index] = slot;
+            pimpl->evict.touch(slot, layer, expert);
+            continue;
+        }
+        ++pimpl->stats.misses;
+        const int32_t fresh = pimpl->evict.victim(layer, pimpl->demand.data(), pimpl->reserved.data());
+        if (fresh < 0) {
+            // unreachable: the admission check above guarantees a slot for every miss
+            throw std::runtime_error("external MoE bank admission disagrees with the slot plan");
+        }
+        pimpl->reserved[fresh] = 1;
+        miss.push_back(expert);
+        target.push_back(fresh);
+        pimpl->selection.slots[index] = fresh;
+    }
+    if (miss.empty()) {
+        ++pimpl->stats.unchanged;
+    }
 
     // read every record of the layer before uploading, so the reads of one shard share one pass
-    const auto & uniq = pimpl->selection.experts;
     for (const auto & [path, names] : found->second) {
+        if (miss.empty()) {
+            continue;
+        }
         pimpl->records.clear();
-        pimpl->reader->read_records(names.front(), uniq, pimpl->io_threads, pimpl->records);
-        for (size_t slot = 0; slot < uniq.size(); ++slot) {
-            const auto & record = pimpl->records[slot];
+        pimpl->reader->read_records(names.front(), miss, pimpl->io_threads, pimpl->records);
+        for (size_t index = 0; index < miss.size(); ++index) {
+            const auto & record = pimpl->records[index];
             for (const auto & name : names) {
                 const auto & binding = pimpl->tensors.at(name);
                 if (binding.offset > record.size() || binding.size > record.size() - binding.offset ||
-                        !pimpl->upload(binding.bank, slot, record.data() + binding.offset, binding.size)) {
+                        !pimpl->upload(binding.bank, target[index], record.data() + binding.offset, binding.size)) {
                     throw std::runtime_error("failed to upload external MoE expert tensor: " + name);
                 }
             }
+            pimpl->stats.bytes_read += record.size();
         }
+    }
+
+    // the slots hold their new records, so the map can follow them
+    for (size_t index = 0; index < miss.size(); ++index) {
+        const int32_t slot = target[index];
+        if (pimpl->evict.layer_of_slot(slot) >= 0) {
+            ++pimpl->stats.evictions;
+            ++pimpl->step_evicted;
+        }
+        pimpl->evict.install(slot, layer, miss[index]);
     }
     std::copy(pimpl->selection.slots.begin(), pimpl->selection.slots.end(), output);
 }

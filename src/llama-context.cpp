@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-admission.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-tiled-bank.h"
@@ -363,13 +364,18 @@ llama_context::llama_context(
         const uint32_t n_experts = external_experts->expert_count();
         const uint32_t top_k = external_experts->expert_used_count();
         const uint32_t slots = params.moe_slot_bank ? params.moe_slot_bank : top_k;
-        if (slots < top_k || slots > n_experts) {
-            throw std::runtime_error("external MoE slot bank must be between top-k and expert count");
+        // one slot holds one (layer, expert) pair, so a bank may hold more slots than experts
+        const uint64_t slots_max = (uint64_t) n_experts * external_experts->layer_count();
+        if (slots < top_k || slots > slots_max) {
+            throw std::runtime_error("external MoE slot bank must be between top-k and layer count times expert count");
         }
         external_slots = slots;
-        if (slots < n_experts && cparams.n_ubatch > slots / top_k) {
-            cparams.n_ubatch = slots / top_k;
-            LLAMA_LOG_INFO("%s: limiting external MoE ubatch to %u rows for %u slots\n", __func__, cparams.n_ubatch, slots);
+        const uint32_t rows = (uint32_t) llama_moe_bank::max_rows_for_slot_bank((int32_t) cparams.n_ubatch,
+                (int32_t) top_k, (int32_t) n_experts, (int32_t) slots);
+        if (rows < cparams.n_ubatch) {
+            LLAMA_LOG_WARN("%s: external MoE bank of %u slots holds %u rows of %u experts per layer, "
+                    "limiting the ubatch from %u to %u\n", __func__, slots, rows, top_k, cparams.n_ubatch, rows);
+            cparams.n_ubatch = rows;
         }
     } else if (params.moe_slot_bank) {
         throw std::runtime_error("a MoE slot bank requires an external expert pack");
@@ -704,6 +710,12 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+
+    if (moe_tiled_bank) {
+        const auto & st = moe_tiled_bank->stats();
+        LLAMA_LOG_INFO("%s: external MoE bank: hits %zu, misses %zu, evictions %zu, unchanged %zu, union_max %zu, bytes_read %zu\n",
+                __func__, st.hits, st.misses, st.evictions, st.unchanged, st.union_max, st.bytes_read);
+    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -1926,6 +1938,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (moe_tiled_bank) {
+        moe_tiled_bank->begin_step();
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

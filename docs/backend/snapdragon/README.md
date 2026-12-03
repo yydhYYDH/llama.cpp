@@ -440,3 +440,17 @@ outliers or `FP16` residual overflow), try stepping down to higher-precision con
   - `> 1`: Hybrid polling budget in milliseconds - polls for up to `N` ms per opbatch before falling back to a blocking wait (default: `50` when supported by the FastRPC driver, `0` otherwise)
 
   The default (`50`) is tuned for general performance and thermal/power balance (covers decode batches while letting the CPU sleep during longer prefills). For benchmarking, consider more aggressive settings like `10`-`20` or `1` for full polling.
+
+### Reading the external MoE bank counters
+
+The external MoE bank logs its counters when the context is freed, in one line:
+
+```
+llama_context: external MoE bank: hits 0, misses 27040, evictions 26912, unchanged 0, union_max 8, bytes_read 42530242560
+```
+
+The hit rate is `hits / (hits + misses)`.
+
+`llama-cli` drops the INFO messages of libllama by default, and libllama maps its own INFO level to
+`LOG_LEVEL_TRACE`, so a run needs `-lv 4` for that line and for the `ggml-hex` startup messages. `-lv 3` only shows
+the messages of the tools themselves. A run without `-lv 4` silently has no counters.

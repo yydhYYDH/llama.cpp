@@ -1,4 +1,5 @@
 #include "../src/llama-moe-tiled-bank.h"
+#include "../src/llama-moe-bank-evict.h"
 #include "../src/llama-moe-experts.h"
 
 #include "ggml-backend-impl.h"
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -218,7 +220,268 @@ static void check_split_callback() {
     GGML_ASSERT(state.consumed == consumed);
 }
 
+// The U2a residency guarantees. Each check runs on its own fixture and its own bank.
+static void check_residency(const fs::path & directory, bool direct_io) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    llama_moe_tiled_bank bank(manifest, test_device(), 3, 1, direct_io);
+    ggml_context_ptr ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    auto * physical = bank.get_experts(gate);
+    GGML_ASSERT(physical);
+    auto * base = static_cast<uint8_t *>(physical->data);
+    // layer 0 writes expert * 5 + family, layer 1 writes 40 + expert * 5 + family
+    auto resident = [&](int32_t slot) { return base[slot * 4096]; };
+
+    // records 0..1: layer 0 takes experts 3, 1 into the first two free slots
+    const std::array<int32_t, 2> first{3, 1};
+    std::array<int32_t, 2> out;
+    const size_t uploads_before = uploads;
+    bank.begin_step();
+    bank.prepare(0, first.data(), out.data(), first.size());
+    GGML_ASSERT((out == std::array<int32_t, 2>({0, 1})));
+    GGML_ASSERT(resident(0) == 15 && resident(1) == 5);
+    GGML_ASSERT(uploads == uploads_before + 6); // 3 tensors per expert
+    // the counters are cumulative over the life of the bank
+    GGML_ASSERT(bank.stats().misses == 2 && bank.stats().hits == 0);
+
+    // a second step that wants the same experts reads nothing at all
+    bank.begin_step();
+    bank.prepare(0, first.data(), out.data(), first.size());
+    GGML_ASSERT(uploads == uploads_before + 6);
+    // two experts, each read once from the shard of its layer
+    GGML_ASSERT(bank.stats().hits == 2 && bank.stats().misses == 2 && bank.stats().bytes_read == 2 * 3 * 4096);
+    GGML_ASSERT(bank.stats().unchanged == 1);
+
+    // the same expert id of another layer is a different record: the shard is per layer,
+    // so layer 1 must not be served the record layer 0 installed
+    GGML_ASSERT(resident(out[0]) == 15 && resident(out[1]) == 5);
+    bank.prepare(1, first.data(), out.data(), first.size());
+    GGML_ASSERT(uploads == uploads_before + 12);
+    GGML_ASSERT(resident(out[0]) == 40 + 15 && resident(out[1]) == 40 + 5);
+
+    // one layer still fits when the bank is exactly its demand: a slot this call already
+    // holds is not taken again, so nothing to grow into is fine
+    const std::array<int32_t, 1> second{2};
+    std::array<int32_t, 1> single;
+    bank.prepare(1, second.data(), single.data(), second.size());
+    GGML_ASSERT(resident(single[0]) == 40 + 2 * 5);
+
+    // a new step reuses any slot, the layer 1 records did not survive for layer 0
+    const std::array<int32_t, 3> three{0, 1, 3};
+    std::array<int32_t, 3> triple;
+    bank.begin_step();
+    bank.prepare(0, three.data(), triple.data(), three.size());
+    // INV-A: every expert of the demand owns a distinct slot
+    GGML_ASSERT(triple[0] != triple[1] && triple[1] != triple[2] && triple[0] != triple[2]);
+    // INV-C: each slot holds the record of the pair the output names
+    for (size_t index = 0; index < three.size(); ++index) {
+        GGML_ASSERT(resident(triple[index]) == three[index] * 5);
+    }
+
+    // INV-A under repetition: one expert is never handed two slots
+    llama_moe_tiled_bank other(manifest, test_device(), 2);
+    const std::array<int32_t, 4> repeat{0, 0, 0, 0};
+    std::array<int32_t, 4> repeated;
+    other.begin_step();
+    other.prepare(0, repeat.data(), repeated.data(), repeat.size());
+    GGML_ASSERT(repeated[0] == repeated[1] && repeated[1] == repeated[2] && repeated[2] == repeated[3]);
+    GGML_ASSERT(other.stats().misses == 1);
+
+    // a miss on a full bank replaces a slot, so the replaced expert is read again next time
+    llama_moe_tiled_bank small(manifest, test_device(), 1);
+    auto * small_physical = small.get_experts(gate);
+    auto * small_base = static_cast<uint8_t *>(small_physical->data);
+    const std::array<int32_t, 1> expert3{3};
+    const std::array<int32_t, 1> expert2{2};
+    std::array<int32_t, 1> one;
+    small.begin_step();
+    small.prepare(0, expert3.data(), one.data(), 1);
+    GGML_ASSERT(one[0] == 0 && small_base[0] == 15);
+    // one slot cannot hold two experts, so the next step has to replace it
+    small.begin_step();
+    small.prepare(0, expert2.data(), one.data(), 1);
+    GGML_ASSERT(one[0] == 0 && small_base[0] == 10);
+    const size_t small_reads = small.stats().misses;
+    small.begin_step();
+    small.prepare(0, expert3.data(), one.data(), 1);
+    GGML_ASSERT(one[0] == 0 && small_base[0] == 15);
+    GGML_ASSERT(small.stats().misses == small_reads + 1);
+
+    // a step that repeats the resident expert hits, so the single slot is never rewritten
+    const size_t small_hits = small.stats().hits;
+    small.begin_step();
+    small.prepare(0, expert3.data(), one.data(), 1);
+    GGML_ASSERT(one[0] == 0 && small.stats().hits == small_hits + 1);
+    GGML_ASSERT(small.stats().unchanged == 1);
+
+    // A prefill splits its graph, so the layers of one step can reach prepare in any order.
+    // Layer 0 asking for the ids layer 1 just installed must read its own records: the
+    // shard is per layer, and serving layer 1's bytes to layer 0 would be a silent wrong
+    // answer. This is the check that fails if the resident map is keyed by expert alone.
+    llama_moe_tiled_bank split(manifest, test_device(), 3);
+    auto * split_base = static_cast<uint8_t *>(split.get_experts(gate)->data);
+    const std::array<int32_t, 1> e1{1};
+    const std::array<int32_t, 1> e2{2};
+    const std::array<int32_t, 1> e3{3};
+    std::array<int32_t, 1> held;
+    split.begin_step();
+    split.prepare(1, e2.data(), held.data(), 1);
+    GGML_ASSERT(split_base[held[0] * 4096] == 40 + 2 * 5);
+
+    const std::array<int32_t, 2> demand{1, 2};
+    std::array<int32_t, 2> split_out;
+    const size_t cross_uploads = uploads;
+    split.prepare(0, demand.data(), split_out.data(), demand.size());
+    // both pairs are new for layer 0, whatever layer 1 left behind
+    GGML_ASSERT(uploads == cross_uploads + 6);
+    GGML_ASSERT(split_base[split_out[0] * 4096] == 1 * 5);
+    GGML_ASSERT(split_base[split_out[1] * 4096] == 2 * 5);
+
+    // the same layer leading two steps in a row still hits its own resident pairs
+    split.begin_step();
+    split.prepare(1, e3.data(), held.data(), 1);
+    const int32_t slot3 = held[0];
+    GGML_ASSERT(split_base[slot3 * 4096] == 40 + 3 * 5);
+    const size_t keep_uploads = uploads;
+    split.begin_step();
+    split.prepare(1, e3.data(), held.data(), 1);
+    GGML_ASSERT(uploads == keep_uploads && held[0] == slot3);
+}
+
+// The policy spellings the environment accepts. lfu<N> keeps the half-life of the decay.
+static void check_evict_policy() {
+    using policy = llama_moe_bank_policy;
+    const auto lru = llama_moe_bank_policy_parse("lru");
+    GGML_ASSERT(lru.type == policy::kind::lru && lru.half_life == 0);
+    const auto lfu = llama_moe_bank_policy_parse("lfu");
+    GGML_ASSERT(lfu.type == policy::kind::lfu && lfu.half_life == 0);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu2").half_life == 2);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu4").half_life == 4);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu128").half_life == 128);
+    GGML_ASSERT(llama_moe_bank_policy_parse("lfu0").type == policy::kind::lfu);
+    for (const char * text : { "", "LFU", "lfu2x", "lfu-1", "lru2", " lfu", "lfu 2", "0", "lfu4294967296" }) {
+        rejects([&] { llama_moe_bank_policy_parse(text); });
+    }
+}
+
+// The setting of LLAMA_MOE_BANK_EVICT reaches the bank: a bad spelling is refused at
+// construction, a known one is accepted.
+static void check_evict_setting(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+#ifndef _WIN32
+    for (const char * text : { "", "lrux", "lfu-1", "LFU", "lfu 2" }) {
+        setenv("LLAMA_MOE_BANK_EVICT", text, 1);
+        rejects([&] { llama_moe_tiled_bank bank(manifest, test_device(), 2); });
+    }
+    setenv("LLAMA_MOE_BANK_EVICT", "lfu0", 1);
+    {
+        llama_moe_tiled_bank bank(manifest, test_device(), 2);
+        GGML_ASSERT(bank.memory_size() == 3 * 4096 * 2);
+    }
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#else
+    (void) directory;
+    (void) manifest;
+#endif
+}
+
+// The victim of a miss. Per policy: A is used four times, B once, B is touched last, then
+// C misses on a full bank. lru drops the least recently used pair A, lfu keeps A and drops
+// the least used pair B.
+static void check_evict_choice(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+
+    auto run = [&](const char * policy) {
+#ifndef _WIN32
+        setenv("LLAMA_MOE_BANK_EVICT", policy, 1);
+#else
+        (void) policy;
+#endif
+        llama_moe_tiled_bank bank(manifest, test_device(), 2);
+        auto * bytes = static_cast<uint8_t *>(bank.get_experts(gate)->data);
+        auto step = [&](int32_t expert) {
+            std::array<int32_t, 1> out;
+            bank.begin_step();
+            bank.prepare(0, &expert, out.data(), 1);
+        };
+        step(0); // A
+        step(1); // B
+        step(0);
+        step(0);
+        step(0);
+        step(0);
+        step(1); // B is the more recent one
+        step(2); // C misses, A and B are both evictable
+        std::vector<uint8_t> markers(2);
+        for (int32_t slot = 0; slot < 2; ++slot) {
+            markers[slot] = bytes[slot * 4096];
+        }
+        return markers;
+    };
+    // the slots were filled in order, so slot 0 held A and slot 1 held B
+    GGML_ASSERT((run("lru") == std::vector<uint8_t>({10, 5})));
+    GGML_ASSERT((run("lfu") == std::vector<uint8_t>({0, 10})));
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#endif
+}
+
+// INV-A and the protection of one call: a slot this call already holds is never handed to
+// another expert of the call, and no pair of the bank ever sits in two slots.
+static void check_evict_invariants(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    auto * up   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(up,   "blk.0.ffn_up_exps.weight");
+
+    // the hit of a call keeps its slot, the miss of the same call takes the other one
+    llama_moe_tiled_bank two(manifest, test_device(), 2);
+    auto * two_gate = static_cast<uint8_t *>(two.get_experts(gate)->data);
+    std::array<int32_t, 2> demand{0, 1};
+    std::array<int32_t, 2> out;
+    two.begin_step();
+    two.prepare(0, demand.data(), out.data(), 2);
+    const int32_t slot0 = out[0];
+    GGML_ASSERT(slot0 != out[1]);
+    const std::array<int32_t, 2> next{0, 2};
+    two.begin_step();
+    two.prepare(0, next.data(), out.data(), next.size());
+    GGML_ASSERT(out[0] == slot0 && out[1] != slot0);
+    GGML_ASSERT(two_gate[out[0] * 4096] == 0 && two_gate[out[1] * 4096] == 10);
+
+    // the up family marks a pair by expert * 5 + 1, so a slot that holds nothing reads 0
+    llama_moe_tiled_bank churn(manifest, test_device(), 3);
+    auto * churn_up = static_cast<uint8_t *>(churn.get_experts(up)->data);
+    for (const auto & ids : std::vector<std::vector<int32_t>>{ { 0, 1, 2 }, { 1, 2, 3 }, { 0, 3 }, { 0, 1, 3 } }) {
+        std::vector<int32_t> slots(ids.size());
+        churn.begin_step();
+        churn.prepare(0, ids.data(), slots.data(), ids.size());
+        for (size_t index = 0; index < ids.size(); ++index) {
+            GGML_ASSERT(churn_up[slots[index] * 4096] == ids[index] * 5 + 1);
+            for (size_t other = index + 1; other < ids.size(); ++other) {
+                GGML_ASSERT(slots[index] != slots[other]);
+            }
+        }
+        for (int32_t first = 0; first < 3; ++first) {
+            for (int32_t second = first + 1; second < 3; ++second) {
+                const uint8_t marker = churn_up[first * 4096];
+                GGML_ASSERT(marker == 0 || marker != churn_up[second * 4096]);
+            }
+        }
+    }
+}
+
 int main() {
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_BANK_EVICT");
+#endif
+    check_evict_policy();
     check_split_callback();
     llama_moe_tiled_selection selection;
     const std::array<int32_t, 6> ids{3, 1, 3, 2, 1, 2};
@@ -254,12 +517,19 @@ int main() {
     const std::array<int32_t, 4> input{3, 1, 3, 1};
     std::array<int32_t, 4> output;
     output.fill(-9);
+    bank.begin_step();
     bank.prepare(0, input.data(), output.data(), input.size());
     GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
     GGML_ASSERT(std::memcmp(physical->data, std::vector<uint8_t>(4096, 15).data(), 4096) == 0);
     GGML_ASSERT(static_cast<uint8_t *>(physical->data)[4096] == 5);
+    // layer 1 selects the same expert ids, but its shard holds different bytes, so the
+    // records must be read again and must not stay those of layer 0
+    const size_t layer0_uploads = uploads;
     bank.prepare(1, input.data(), output.data(), input.size());
-    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[0] == 55 && allocations == 3);
+    GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
+    GGML_ASSERT(uploads == layer0_uploads + 6);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[0] == 40 + 15);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[4096] == 40 + 5);
 
     const size_t previous_uploads = uploads;
     output.fill(-9);
@@ -269,15 +539,49 @@ int main() {
     GGML_ASSERT(uploads == previous_uploads && output[0] == -9);
     rejects([&] { bank.prepare(9, input.data(), output.data(), input.size()); });
     rejects([&] { bank.prepare(0, output.data(), output.data(), output.size()); });
+    // a fresh demand must fail cleanly, and a later demand of the same experts must retry the read
+    const std::array<int32_t, 2> fresh{2, 0};
+    std::array<int32_t, 2> fresh_out;
+    fresh_out.fill(-9);
+    bank.begin_step();
     fail_upload = uploads + 2;
-    rejects([&] { bank.prepare(0, input.data(), output.data(), input.size()); });
-    GGML_ASSERT(output[0] == -9);
+    rejects([&] { bank.prepare(0, fresh.data(), fresh_out.data(), fresh.size()); });
+    GGML_ASSERT(fresh_out[0] == -9);
     fail_upload = 0;
+    // the failed experts are not resident, so the next prepare reads them again
+    const size_t retry_uploads = uploads;
+    const size_t retry_hits = bank.stats().hits;
+    bank.begin_step();
+    bank.prepare(0, fresh.data(), fresh_out.data(), fresh.size());
+    GGML_ASSERT(uploads == retry_uploads + 6);
+    // nothing was installed by the failed call, so both experts are read again
+    GGML_ASSERT(bank.stats().hits == retry_hits);
+
+    bank.begin_step();
     bank.prepare(0, input.data(), output.data(), input.size());
-    GGML_ASSERT((output == std::array<int32_t, 4>({0, 1, 0, 1})));
+    for (size_t index = 0; index < input.size(); ++index) {
+        GGML_ASSERT(static_cast<uint8_t *>(physical->data)[output[index] * 4096] == input[index] * 5);
+    }
+    // a truncated shard is caught by a read, a hit never touches the file
     fs::resize_file(data.directory / "0.bin", 1);
+    const std::array<int32_t, 2> truncated{3, 1};
+    bank.begin_step();
+    bank.prepare(0, truncated.data(), fresh_out.data(), truncated.size());
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[fresh_out[0] * 4096] == 15);
+    GGML_ASSERT(static_cast<uint8_t *>(physical->data)[fresh_out[1] * 4096] == 5);
     output.fill(-9);
-    rejects([&] { bank.prepare(0, input.data(), output.data(), input.size()); });
+    rejects([&] { bank.prepare(0, fresh.data(), output.data(), fresh.size()); });
     GGML_ASSERT(output[0] == -9);
     GGML_ASSERT((input == std::array<int32_t, 4>({3, 1, 3, 1})));
+
+    // the victim choice and its invariants, on their own fixtures
+    fixture evict_data;
+    check_evict_setting(evict_data.directory);
+    check_evict_choice(evict_data.directory);
+    check_evict_invariants(evict_data.directory);
+
+    // the resident map must behave the same for both read paths
+    fixture residency_data;
+    check_residency(residency_data.directory, false);
+    check_residency(residency_data.directory, true);
 }
