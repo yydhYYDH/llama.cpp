@@ -11,22 +11,22 @@ Status: `[ ]` not started, `[~]` in progress, `[x]` done and merged.
 
 ## Already done
 
-- [x] **U1a read** batch the expert record reads, one pass per shard, dedup, optional threads, O_DIRECT. PR #11.
-- [x] **U3 admission** live-union decision instead of a static clamp and a hard throw. `src/llama-moe-admission.h`, 88 source lines. PR #16.
-- [x] **U3 eviction** indexed LRU/LFU victim selection. `src/llama-moe-bank-evict.h`, 108 source lines. PR #16.
-- [x] **U7 dispatch** one row-count criterion for HVX against HMX. `ggml/src/ggml-hexagon/htp-mm-dispatch.h`, 200 source lines. PR #12.
-- [x] **U4 upload** a resident slot bank that the HTP kernels index directly. `src/llama-moe-tiled-bank.cpp`, PR #16.
-- [x] **U8 graph fusion** no work: this tree has nine fusions that moe-exp does not, and the one it has extra needs a slab layer that is not here.
+- [x] **U1a read** batch the expert record reads, one pass per shard, dedup, optional threads, O_DIRECT. PR #11. <!-- owner: b1-io-prefetch | worktree: /home/yydh/wt/u1b | commit: 8537f06 -->
+- [x] **U3 admission** live-union decision instead of a static clamp and a hard throw. `src/llama-moe-admission.h`, 88 source lines. PR #16. <!-- owner: u3-impl | worktree: | commit: 486d412 -->
+- [x] **U3 eviction** indexed LRU/LFU victim selection. `src/llama-moe-bank-evict.h`, 108 source lines. PR #16. <!-- owner: u2b-evict | worktree: | commit: 1bf29e3 -->
+- [x] **U7 dispatch** one row-count criterion for HVX against HMX. `ggml/src/ggml-hexagon/htp-mm-dispatch.h`, 200 source lines. PR #12. <!-- owner: hexagon-build | worktree: | commit: 06735c4 -->
+- [x] **U4 upload** a resident slot bank that the HTP kernels index directly. `src/llama-moe-tiled-bank.cpp`, PR #16. <!-- owner: u2a-persistent-bank | worktree: | commit: 686e39c -->
+- [x] **U8 graph fusion** no work: this tree has nine fusions that moe-exp does not, and the one it has extra needs a slab layer that is not here. <!-- owner: hexagon-build | worktree: | commit: 3e253c6 -->
 
 ## Remaining, in dependency order
 
 Every row needs an owner, a commit, and evidence. A row with no owner is not started.
 
-- [ ] **W1 slot state** `llama-moe-slot-state.{h,cpp}` (737 + 295 lines) and `llama-moe-slot-cache.{h,cpp}` (782 + 332) and `llama-moe-slot-manager.h` (408). The per-layer residency state, the record cache the window reads through, and the manager that answers which slot a layer's expert lives in. Pure host structures, no device.
-- [ ] **W2 decode window** `llama-moe-slot.cpp` window part, `llama-context.cpp` +395, `include/llama.h` +43 in moe-exp. A per-layer window of `c` cache slots plus `k` prefetch slots, so a layer only competes with its own history. This is where the official engine's 2.82x comes from.
+- [x] **W1 slot state** `llama-moe-slot-state.{h,cpp}` (737 + 295 lines) and `llama-moe-slot-cache.{h,cpp}` (782 + 332) and `llama-moe-slot-manager.h` (408). The per-layer residency state, the record cache the window reads through, and the manager that answers which slot a layer's expert lives in. Pure host structures, no device. <!-- owner: w1-slotstate | worktree: /home/yydh/wt/w1 | commit: 489487b -->
+- [~] **W2 bank sizing** The per-layer window was the plan until W2a measured it. Partitioning a 1024 slot bank per layer gave only 55.18% -> 56.83% (+1.65 pp) and turned negative at 3200 slots (-1.09 pp), because when every layer's working set fits, a shared slot can hold any hot pair. What did reproduce is capacity: a shared 3200 slot / 4.8 GB bank reached 81.00% hit rate and 8.08 GB read against 19.06 GB at 1024, and ran at 6.5-6.7 tok/s without collapsing, contradicting the earlier 'past 2.4 GB the bank collapses' reading. So the item is now: confirm that with an interleaved A/B, then size the bank. Per-layer windows and per-layer backings are only needed if the A/B shows large shared banks really do collapse. <!-- owner: w2a-partition | worktree: /home/yydh/wt/w2a | commit: -->
 - [ ] **W3 lookahead prefetch** `llama-moe-prefetch-schedule.h` (75) and the lookahead part of `slot.cpp`. Predict layer N+1 while N computes, and read straight into that layer's window slots so the next step hits instead of reading.
-- [ ] **W4 io admission** `llama-moe-io-admission.h` (269). Foreground against background read ordering, a budget, and cancellation. Only meaningful once W3 exists.
-- [ ] **W5 per-layer backings** the 239 Hexagon lines in `ggml-hexagon.cpp` plus the arena handling. A 3200 slot window needs 5 GiB, which one buffer cannot hold, so the backing has to be per layer and the mapping has to follow the active layer.
+- [ ] **W4 io admission** `llama-moe-io-admission.h` (269). Foreground against background read ordering, a budget, and cancellation. Only meaningful once W3 exists. <!-- owner: w4-admission | worktree: /home/yydh/wt/w4 | commit: -->
+- [ ] **W5 per-layer backings** the 239 Hexagon lines in `ggml-hexagon.cpp` plus the arena handling. A 3200 slot window needs 5 GiB, which one buffer cannot hold, so the backing has to be per layer and the mapping has to follow the active layer. <!-- owner: w5-backing | worktree: /home/yydh/wt/w5 | commit: -->
 - [ ] **W6 park and prewarm** `park_expert_memory`, `ensure_unparked`, `prewarm_experts`, `set_prefill_warm_enabled`, and the deferred trigger (`process_deferred`, `build_deferred_trigger`) in `slot.cpp`.
 - [ ] **W7 shared cache** `llama-moe-shared-cache.h` (206) and `unmap-state.h` (62). Shared residency across layers and the unmap bookkeeping.
 - [ ] **W8 custom mapping** `map_custom`, `map_custom_lookahead`, `matmul_split`. The graph side that lets a lookahead or deferred supply reach the right tensor.
