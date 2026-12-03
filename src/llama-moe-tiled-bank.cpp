@@ -48,7 +48,7 @@ struct llama_moe_tiled_bank::impl {
 
     using key = std::tuple<std::string, ggml_type, int64_t, int64_t>;
 
-    impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads) :
+    impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
         dev(device), n_expert(manifest.expert_count()), n_slots(capacity), io_threads(io_threads) {
         if (!dev || manifest.layout() != llama_moe_experts_layout::hexagon_tiled ||
                 n_slots <= 0 || n_slots > n_expert) {
@@ -75,7 +75,7 @@ struct llama_moe_tiled_bank::impl {
         if (!buft || !ggml_backend_dev_supports_buft(dev, buft)) {
             throw std::runtime_error("external MoE backend does not support an expert bank");
         }
-        reader = std::make_unique<llama_moe_tiled_experts>(manifest, pack);
+        reader = std::make_unique<llama_moe_tiled_experts>(manifest, pack, direct_io);
         const size_t overhead = ggml_tensor_overhead();
         if (manifest.tensors().size() > std::numeric_limits<size_t>::max() / overhead) {
             throw std::overflow_error("external MoE tensor metadata size overflows");
@@ -138,8 +138,8 @@ struct llama_moe_tiled_bank::impl {
     size_t io_threads = 0;
 };
 
-llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads) :
-    pimpl(std::make_unique<impl>(manifest, device, capacity, io_threads)) {}
+llama_moe_tiled_bank::llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
+    pimpl(std::make_unique<impl>(manifest, device, capacity, io_threads, direct_io)) {}
 
 llama_moe_tiled_bank::~llama_moe_tiled_bank() = default;
 

@@ -1781,6 +1781,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_slot_bank       = params.moe_slot_bank;
     cparams.moe_io_threads      = params.moe_io_threads;
+    cparams.moe_io_direct       = params.moe_io_direct;
 
     return cparams;
 }

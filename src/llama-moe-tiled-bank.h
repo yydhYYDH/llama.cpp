@@ -23,7 +23,7 @@ private:
 class llama_moe_tiled_bank {
 public:
     // io_threads > 0 starts that many workers per shard pass; only useful when the shard is read with direct I/O
-    llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads = 0);
+    llama_moe_tiled_bank(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads = 0, bool direct_io = false);
     ~llama_moe_tiled_bank();
 
     ggml_tensor * get_experts(const ggml_tensor * logical) const;

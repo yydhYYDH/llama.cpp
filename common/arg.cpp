@@ -3086,6 +3086,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_IO_THREADS"));
     add_opt(common_arg(
+        {"--moe-io-direct"},
+        "read the external Hexagon expert shards without the page cache; makes --moe-io-threads overlap the reads",
+        [](common_params & params) {
+            params.moe_io_direct = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_IO_DIRECT"));
+    add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
         "paths may live anywhere, including on different drives; --ple is an alias for --shard",
