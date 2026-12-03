@@ -462,6 +462,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
         LABEL "behavior backend"
         LINK ggml-base Threads::Threads)
     target_include_directories(test-hexagon-expert-pack PRIVATE ../ggml/include ../ggml/src)
+
+    llama_build_and_test(test-hexagon-mm-dispatch.cpp
+        LABEL "behavior backend")
+    target_include_directories(test-hexagon-mm-dispatch PRIVATE ../ggml/include ../ggml/src)
 endif()
 
 if (GGML_HEXAGON AND GGML_BACKEND_DL AND NOT LLAMA_USE_SYSTEM_GGML)
