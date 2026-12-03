@@ -248,3 +248,36 @@ t/s on the quietest run, which is the same measurement within this run-to-run sp
   splits) is checked per step, but the split count depends on the graph.
 - The official engine's 13.6 t/s was not measured in this task. Its cache and thermal
   state must be recorded before the 2.21x ratio is used as a steady-state claim.
+
+## Update: the breakdown on current main (`3f09d00`)
+
+The table above was taken with the old read protocol. main now reads the shard parts
+straight into their slots with four parallel preads over O_DIRECT, so the read and the
+CPU split changed. Re-measured with the same instrumentation, medians of the 64 decode
+steps, warm page cache (4.8-5.4 GB `Cached`), device loadavg 5.8-8.9:
+
+| line item | old protocol ms/step | current main ms/step | share |
+|---|---|---|---|
+| read_records of the misses | 77.1-85.3 | **47.8** | 43% |
+| DSP drain waits (`flush_sync`) | 43.7 | **44.1** | 40% |
+| CPU routing splits | 9.8-18.7 | **3.5** | 3% |
+| HTP split enqueue | 8.1-8.6 | **9.5** | 8.5% |
+| end of step synchronize | 6.3 | **6.3** | 6% |
+| measured decode step | 143.6-160.3 | **111.8** | 100% |
+
+Same session, same binary, the arm is switched by env (`LLAMA_MOE_IO_CRC=1
+--moe-io-threads 1 --no-moe-io-direct` against the defaults). The bank counters are
+identical in both arms (21902 hits, 5138 misses, 8081375232 bytes).
+
+Two corrections to the old table follow from this. First, the CPU routing was not
+35.7 ms of real work: part of it was page-cache churn from the buffered staging reads,
+and it goes to 1.5-5.5 ms once the reads are unbuffered and direct. Second, the read
+is no longer dominant on its own; the read (47.8) and the exposed DSP execution (44.1)
+are now balanced, and together they are 82% of the step.
+
+The step is still a plain serial sum, so hiding the read inside the DSP wait would put
+the step at about 63 ms (15.9 t/s). The per-layer window is 1.1 ms, which at the current
+1.3-1.6 GB/s per record covers 0.9-1.2 records, against the 1.2 records a layer
+actually misses. Lookahead that reads the predicted top-8 needs 2.0-2.9 records to
+cover 0.6-1.2 of them, which is why it costs 50% more bytes and loses; see
+docs/moe-prefetch-tail.md.
