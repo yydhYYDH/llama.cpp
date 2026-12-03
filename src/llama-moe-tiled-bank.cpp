@@ -1,5 +1,6 @@
 #include "llama-moe-tiled-bank.h"
 
+#include "llama-moe-admission.h"
 #include "llama-moe-experts.h"
 
 #include "ggml-cpp.h"
@@ -51,7 +52,7 @@ struct llama_moe_tiled_bank::impl {
     impl(const llama_moe_experts & manifest, ggml_backend_dev_t device, int32_t capacity, size_t io_threads, bool direct_io) :
         dev(device), n_expert(manifest.expert_count()), n_slots(capacity), io_threads(io_threads) {
         if (!dev || manifest.layout() != llama_moe_experts_layout::hexagon_tiled ||
-                n_slots <= 0 || n_slots > n_expert) {
+                n_slots <= 0 || (int64_t) n_slots > (int64_t) n_expert * (int64_t) manifest.layer_count()) {
             throw std::invalid_argument("external MoE bank requires a tiled pack, device and valid capacity");
         }
         const auto registry = ggml_backend_dev_backend_reg(dev);
@@ -217,12 +218,34 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         throw std::out_of_range("external MoE demand layer is absent from the manifest");
     }
 
-    pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_slots);
+    pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_expert);
     const auto & uniq = pimpl->selection.experts;
 
     auto & resident = pimpl->expert_slot[layer];
     if (resident.empty()) {
         resident.assign(pimpl->n_expert, -1);
+    }
+
+    std::vector<uint8_t> demand(pimpl->n_expert, 0);
+    for (const int32_t expert : uniq) {
+        demand[expert] = 1;
+    }
+
+    // decide before planning: a demand wider than the bank must not fail halfway through a plan
+    int32_t held = 0;
+    for (const int32_t expert : uniq) {
+        held += resident[expert] >= 0;
+    }
+    int32_t free_slots = 0;
+    for (int32_t slot = 0; slot < pimpl->n_slots; ++slot) {
+        free_slots += pimpl->slot_expert[slot] < 0;
+    }
+    const int32_t evictable = pimpl->n_slots - free_slots - held;
+    const auto decision = llama_moe_bank::decide_layer((int32_t) uniq.size(), free_slots + held, evictable);
+    pimpl->stats.union_max = std::max(pimpl->stats.union_max, uniq.size());
+    if (decision.v == llama_moe_bank::admit::reject) {
+        throw std::runtime_error("external MoE bank holds " + std::to_string(pimpl->n_slots) + " slots but layer " +
+                std::to_string(layer) + " selects " + std::to_string(uniq.size()) + " experts");
     }
 
     // supply runs for one layer right before that layer computes, and every upload waits for
@@ -233,23 +256,17 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         // this layer keeps the slots it was given in this call
         for (int32_t step = 0; step < pimpl->n_slots; ++step) {
             const int32_t slot = (pimpl->next_slot + step) % pimpl->n_slots;
-            const int32_t held = pimpl->slot_expert[slot];
-            const bool kept = pimpl->slot_layer[slot] == layer && held >= 0 && demand[held];
+            const int32_t occupant = pimpl->slot_expert[slot];
+            const bool kept = pimpl->slot_layer[slot] == layer && occupant >= 0 && demand[occupant];
             if (!taken[slot] && !kept) {
                 taken[slot] = 1;
                 pimpl->next_slot = (slot + 1) % pimpl->n_slots;
                 return slot;
             }
         }
-        // every slot holds a pair this layer still needs, so the layer needs more slots than
-        // the bank has and the layer cannot be supplied at all
-        throw std::runtime_error("external MoE bank is smaller than the demand of one layer");
+        // unreachable: the admission check above guarantees a slot for every miss
+        throw std::runtime_error("external MoE bank admission disagrees with the slot plan");
     };
-
-    std::vector<uint8_t> demand(pimpl->n_expert, 0);
-    for (const int32_t expert : uniq) {
-        demand[expert] = 1;
-    }
 
     // plan every slot the layer needs before reading, so a failed read or upload changes nothing
     std::vector<int32_t> miss;

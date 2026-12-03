@@ -18,6 +18,8 @@ struct llama_moe_tiled_bank_stats {
     size_t unchanged  = 0;
     // slots overwritten by the record of another pair
     size_t evictions  = 0;
+    // widest single layer demand seen, in distinct experts
+    size_t union_max  = 0;
 };
 
 struct llama_moe_tiled_selection {
