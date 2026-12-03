@@ -303,6 +303,18 @@ class HexagonToolchain:
 
         return objdump, addr2line
 
+    def _container_tools_root(self) -> str:
+        # the toolchain container installs the SDK under /opt/hexagon/<version>; resolve the version from the host SDK
+        sdk_root = os.environ.get("HEXAGON_SDK_ROOT", "/opt/hexagon")
+        for version_dir in (Path(sdk_root), Path(sdk_root).parent):
+            tools_parent = version_dir / "tools" / "HEXAGON_Tools"
+            if not tools_parent.is_dir():
+                continue
+            for t_dir in sorted(tools_parent.iterdir()):
+                if (t_dir / "Tools" / "bin").is_dir():
+                    return f"/opt/hexagon/{version_dir.name}/tools/HEXAGON_Tools/{t_dir.name}"
+        return "/opt/hexagon/6.7.0.0/tools/HEXAGON_Tools/21.0.04"
+
     def run_tool(self, tool_name: str, args: List[str], stdin_data: Optional[str] = None) -> str:
         # Execute tool either natively or inside Docker container
         if not self.use_docker:
@@ -349,7 +361,8 @@ class HexagonToolchain:
         if platform.system() != "Windows":
             docker_cmd += ["-u", f"{os.getuid()}:{os.getgid()}"]
 
-        default_tools_root = "/opt/hexagon/6.7.0.0/tools/HEXAGON_Tools/21.0.04"
+        # the container sets HEXAGON_TOOLS_ROOT; fall back to the env of the caller, then to the SDK layout
+        default_tools_root = os.environ.get("HEXAGON_TOOLS_ROOT") or self._container_tools_root()
         sh_cmd = f'exec "${{HEXAGON_TOOLS_ROOT:-{default_tools_root}}}/Tools/bin/{tool_bin}" "$@"'
         docker_cmd += [self.image, "sh", "-c", sh_cmd, "--"] + translated_args
 

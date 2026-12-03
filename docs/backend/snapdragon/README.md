@@ -49,11 +49,11 @@ Alternatively, you can build llama.cpp manually by entering the cross-compilatio
 Preset CMake variables:
   ANDROID_ABI="arm64-v8a"
   ...
-  CMAKE_TOOLCHAIN_FILE="/opt/android-ndk-r28b/build/cmake/android.toolchain.cmake"
+  CMAKE_TOOLCHAIN_FILE="$env{ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake"
   GGML_HEXAGON="ON"
   GGML_OPENCL="ON"
   GGML_OPENMP="OFF"
-  HEXAGON_SDK_ROOT="/opt/hexagon/6.7.0.0"
+  HEXAGON_SDK_ROOT="$env{HEXAGON_SDK_ROOT}"
 ...
 -- Including OpenCL backend
 -- Including Hexagon backend
