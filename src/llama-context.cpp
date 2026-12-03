@@ -358,7 +358,7 @@ llama_context::llama_context(
     if (external_experts) {
         if (model.devices.size() != 1 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 params.moe_cache_size != 0 || cparams.n_seq_max != 1 || params.ctx_other ||
-                params.n_rs_seq != 0 || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.no_alloc()) {
+                params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.no_alloc()) {
             throw std::runtime_error("external MoE experts require a single HTP device and a single ordinary inference sequence");
         }
         const uint32_t n_experts = external_experts->expert_count();
@@ -368,6 +368,14 @@ llama_context::llama_context(
         const uint64_t slots_max = (uint64_t) n_experts * external_experts->layer_count();
         if (slots < top_k || slots > slots_max) {
             throw std::runtime_error("external MoE slot bank must be between top-k and layer count times expert count");
+        }
+        // a speculative step verifies the draft tokens plus one row in a single ubatch, and the
+        // bank caps that ubatch at slots / top-k, so the bank must hold the whole verify batch
+        if (cparams.n_rs_seq > 0 && slots / top_k < cparams.n_rs_seq + 1) {
+            throw std::runtime_error(format(
+                    "speculative decoding with external MoE experts needs a bank of at least %u slots "
+                    "(%u rows of %u experts), got %u",
+                    top_k * (cparams.n_rs_seq + 1), cparams.n_rs_seq + 1, top_k, slots));
         }
         external_slots = slots;
         const uint32_t rows = (uint32_t) llama_moe_bank::max_rows_for_slot_bank((int32_t) cparams.n_ubatch,

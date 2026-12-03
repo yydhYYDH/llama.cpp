@@ -3160,6 +3160,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
     const auto & params_spec = params.speculative.draft;
     common_params result = params;
 
+    // the draft model is dense and must not inherit the expert pack of the target
+    result.moe_experts_path.clear();
+    result.moe_slot_bank = 0;
+
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
