@@ -1,0 +1,71 @@
+# External MoE runtime migration checklist
+
+Source: `/home/yydh/moe-exp` at `origin/main`, `docs/HANDOFF-moe-exp-to-llama.cpp.md`.
+Target: this tree. Every row is one reviewable change with its own evidence.
+
+Line counts are the source files at `origin/main`, so the size of each row is
+what has to be understood, not what has to be copied. The target tree differs
+enough that each row is a rewrite against this structure.
+
+Status: `[ ]` not started, `[~]` in progress, `[x]` done and merged.
+
+## Already done
+
+- [x] **U1a read** batch the expert record reads, one pass per shard, dedup, optional threads, O_DIRECT. PR #11.
+- [x] **U3 admission** live-union decision instead of a static clamp and a hard throw. `src/llama-moe-admission.h`, 88 source lines. PR #16.
+- [x] **U3 eviction** indexed LRU/LFU victim selection. `src/llama-moe-bank-evict.h`, 108 source lines. PR #16.
+- [x] **U7 dispatch** one row-count criterion for HVX against HMX. `ggml/src/ggml-hexagon/htp-mm-dispatch.h`, 200 source lines. PR #12.
+- [x] **U4 upload** a resident slot bank that the HTP kernels index directly. `src/llama-moe-tiled-bank.cpp`, PR #16.
+- [x] **U8 graph fusion** no work: this tree has nine fusions that moe-exp does not, and the one it has extra needs a slab layer that is not here.
+
+## Remaining, in dependency order
+
+Every row needs an owner, a commit, and evidence. A row with no owner is not started.
+
+- [ ] **W1 slot state** `llama-moe-slot-state.{h,cpp}` (737 + 295 lines) and `llama-moe-slot-cache.{h,cpp}` (782 + 332) and `llama-moe-slot-manager.h` (408). The per-layer residency state, the record cache the window reads through, and the manager that answers which slot a layer's expert lives in. Pure host structures, no device.
+- [ ] **W2 decode window** `llama-moe-slot.cpp` window part, `llama-context.cpp` +395, `include/llama.h` +43 in moe-exp. A per-layer window of `c` cache slots plus `k` prefetch slots, so a layer only competes with its own history. This is where the official engine's 2.82x comes from.
+- [ ] **W3 lookahead prefetch** `llama-moe-prefetch-schedule.h` (75) and the lookahead part of `slot.cpp`. Predict layer N+1 while N computes, and read straight into that layer's window slots so the next step hits instead of reading.
+- [ ] **W4 io admission** `llama-moe-io-admission.h` (269). Foreground against background read ordering, a budget, and cancellation. Only meaningful once W3 exists.
+- [ ] **W5 per-layer backings** the 239 Hexagon lines in `ggml-hexagon.cpp` plus the arena handling. A 3200 slot window needs 5 GiB, which one buffer cannot hold, so the backing has to be per layer and the mapping has to follow the active layer.
+- [ ] **W6 park and prewarm** `park_expert_memory`, `ensure_unparked`, `prewarm_experts`, `set_prefill_warm_enabled`, and the deferred trigger (`process_deferred`, `build_deferred_trigger`) in `slot.cpp`.
+- [ ] **W7 shared cache** `llama-moe-shared-cache.h` (206) and `unmap-state.h` (62). Shared residency across layers and the unmap bookkeeping.
+- [ ] **W8 custom mapping** `map_custom`, `map_custom_lookahead`, `matmul_split`. The graph side that lets a lookahead or deferred supply reach the right tensor.
+
+## Targets
+
+- [ ] Decode throughput above 12 tok/s on MiniCPM, against 4.4 today and 18.9 for the official engine.
+- [ ] Bank hit rate above 70%, against 55% today and 78% for the official engine.
+- [ ] Read bytes per token below 150 MiB, against 306 today and about 71 for the official engine.
+
+
+## How this list stays honest
+
+The failure mode this list exists to prevent is a migration that reports
+success while leaving most of the runtime behind. The first pass of this work
+did exactly that: it migrated about 1300 lines of 13958 and reported the
+remaining 6600 required lines as closed or unnecessary.
+
+Three rules keep it from happening again.
+
+1. Every row carries an owner and a commit hash. A row with no owner is not
+   started, whatever a summary says. The owner is a named teammate on the
+   shared task board, and the task description holds the acceptance criteria.
+2. A row is `[x]` only with evidence: a test that asserts something specific,
+   or a device or host measurement with its configuration. A row that turns out
+   to be unnecessary is struck through with the evidence that shows why, and the
+   evidence has to be a reading of the code, not a guess.
+3. The Lead checks the board against this file at the end of every work round
+   and reports the count of rows with an owner, rows with evidence, and rows
+   still open. The counts go in the status report, so a shrinking list is
+   visible rather than assumed.
+
+The parallel work is split so write scopes do not overlap, one git worktree per
+row, and rows that depend on each other are ordered by the task board rather
+than by conversation.
+
+## Rules
+
+1. A row is only `[x]` when it has a commit, a test or benchmark, and a device or host number. A row that turned out to be unnecessary is struck through with the evidence, not silently dropped.
+2. Each row has exactly one owner at a time. Write scopes on the shared task board do not overlap.
+3. The target tree is the reference for structure. Do not port a moe-exp file verbatim; port what it does.
+4. Every number states the configuration it was measured in.
