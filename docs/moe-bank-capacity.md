@@ -105,22 +105,29 @@ Consequence: 3200 shared slots already reach 81.0%, above the official engine's
 78.3%, so hit rate parity is reached without per layer backings and without a
 per layer window.
 
-## Memory at 3200 slots
+## Memory: where the capacity ceiling is
 
-From the bank line and the memory breakdown line of a 3200 slot run:
+The bank is allocated on HTP0 and its pages come out of the same RAM pool as
+everything else. Both figures are from the memory breakdown line of the runs:
 
-- bank allocation: 4800.00 MiB (`external MoE bank on HTP0, 3200 slots, 4800.00 MiB`);
-- HTP0 breakdown: 6286 MiB self out of 8192 MiB, that is model 1411 + context 4872 +
-  compute 2, where the bank is part of the context figure;
-- host side: `llama-cli` peak RSS 505 MiB, the 15 GB pack stays on flash and is
-  read through the page cache, the 1.66 GB model file is mapped;
-- system RAM: 15.60 GB total, `MemAvailable` 11.55 GiB before the run, 5.00 GiB at
-  the lowest sample during it, 8.50 GiB after exit. The bank pages come out of the
-  same pool, so the run costs about 6.5 GB of the phone's RAM in total.
+| slots | bank | HTP0 breakdown (MiB) | HTP0 used | share of arena |
+|---|---|---|---|---|
+| 1600 | 2400 MiB | `8192 = 8192 + (3886 = 1411 + 2472 + 2)` | 3886 / 8192 | 47.4% |
+| 3200 | 4800 MiB | `8192 = 8192 + (6286 = 1411 + 4872 + 2)` | 6286 / 8192 | 76.7% |
 
-So 3200 slots leaves about 5 GiB of system RAM and about 1.9 GiB of the 8192 MiB
-HTP0 arena. A 4800 slot bank (7.2 GB) would not fit with the model. 3200 slots is
-close to the practical ceiling on this device.
+The context figure is the bank plus 72 MiB of other context, so 2472 = 2400 + 72
+and 4872 = 4800 + 72. The model figure is the non expert weights on HTP0.
+
+Host side at 3200 slots: `llama-cli` peak RSS 505 MiB, the 15 GB pack stays on
+flash and is read through the page cache, the 1.66 GB model file is mapped.
+System RAM is 15.60 GB in total: `MemAvailable` was 11.55 GiB before the run,
+5.00 GiB at the lowest sample during it, and 8.50 GiB after exit, so the run costs
+about 6.5 GB of the phone's RAM in total.
+
+**The HTP0 arena is 8192 MiB. 3200 slots uses 76.7% of it, and a 4800 slot bank
+(7.2 GB) necessarily overflows it. With system RAM down to 5.0 GiB available
+during the run, 3200 slots is the ceiling of this machine.** Capacity therefore
+cannot close the remaining throughput gap; the pipeline work has to.
 
 ## Harness baselines
 

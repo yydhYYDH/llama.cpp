@@ -20,7 +20,8 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 | ~~U4b~~ | prefetch worker: background read of predicted experts into host staging | U4a | ~200 | **closed, no gain:** +21% bytes, A/B neutral |
 | ~~U5~~ | io admission: foreground/background fifo, budget, cancel | U4b | **0, closed** | none: it admits background reads, and U4b closed without a background reader |
 | ~~H1~~ | diff `hmx-mm-kernels-tiled.h` against this fork's fp/int split headers | - | **0, closed** | none (zero-change node, green device gate) |
-| **U6** | elastic window: per-layer decode backings so a slot only holds one layer's records and the mapping window follows the active layer | U2b | ~800+ | device: hit rate and t/s at 3200 slots vs the 1024 slot single bank ceiling |
+| ~~U6~~ | elastic window: per-layer decode backings so a slot only holds one layer's records and the mapping window follows the active layer | U2b | **0, deferred** | none for hit rate: a shared 3200 slot bank already reaches 81.0% and this machine cannot hold more than 3200 slots |
+| **U7** | remove the per layer DSP drain: the expert upload synchronizes the DSP once per layer, so one token drains the pipeline 40 times | U3 | ? | step timing at 3200 slots (read, upload, flush_sync count, compute), then t/s A/B with the drain removed |
 | **H2** | unified HTP mm dispatch (`htp-mm-dispatch.h`), fusing five moe-exp PRs into one criterion | - | ~200 | device: t/s across row counts 1..64, HVX vs HMX crossover |
 | **H3** | graph fusion on HTP | H2 | ~300 | device: operator count + t/s |
 | **H4** | bank-aware `mul_mat_id`: add the bank base offset into the expert index so a resident bank needs no per-expert copy | U2a | ~200 | device: t/s of a hit step, plus bytes memcpy'd per token |
@@ -28,27 +29,33 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 Not migrated: `slot-state`, `slot-cache`, `unmap-state` (~1800 lines). They are
 not wired into the moe-exp runtime either - `slot.cpp` does not include them and
 `src/CMakeLists.txt` compiles only `llama-moe-slot.cpp`. The elastic window
-(the 10 hexagon files in the `(b)` class) is out of scope, but the capacity sweep
-below shows that it is the only known way past the 55% hit rate of the shared
-bank, so it is recorded as U6 rather than dropped.
+(the 10 hexagon files in the `(b)` class) is out of scope. It was recorded as U6
+because the first capacity sweep was read as a 55% ceiling of the shared bank that
+only per layer backings could pass. That reading did not survive: a shared 3200
+slot bank reaches 81.0% hit rate, so U6 is deferred and U7 is next. The old reading
+and the new numbers are both kept under `## Resolved nodes`.
 
 ## DAG
 
 ```
-      U1a -----------> U2a --+--> U2b --> U3 --> U6
+      U1a -----------> U2a --+--> U2b --> U3 --> U7
                              |
                              +--> U4a (closed with U4b)
                              |
                              +--> H4
+
+      U6 deferred: a shared 3200 slot bank already matches the reference engine
 
       H2 --> H3
 
   (H2..H3 are independent of U1..U5)
 ```
 
-Critical path for the host side: `U1a -> U2a -> U2b -> U3 -> U6`. U1b and U4b
+Critical path for the host side: `U1a -> U2a -> U2b -> U3 -> U7`. U1b and U4b
 are closed; they were both attempts to hide the read behind compute, and the
-capacity sweep below shows the read is not the binding constraint.
+capacity sweep below shows the read is not the binding constraint. Hit rate is
+now at the reference engine's level at 3200 slots, so the remaining gap is the per
+layer DSP drain, not the cache.
 
 ## Why U2a is a node of its own
 
@@ -153,7 +160,7 @@ reads; with no background reader there is nothing to admit, budget or cancel. Th
 stays as the step that becomes real again if a reader ever prefetches into resident
 slots instead of host memory.
 
-**Capacity sweep: the shared bank tops out at 55% hit rate.** Canoe, MiniCPM Q3
+**Capacity sweep (first pass): the shared bank appeared to top out at 55% hit rate.** Canoe, MiniCPM Q3
 pack, `-ub 1 -b 1 -c 512 --temp 0 --seed 42 -n 64`, default lru policy. Hit rate
 and bytes are bank counters, so they carry no run to run noise; the t/s column is
 one sequential run each.
@@ -165,6 +172,8 @@ one sequential run each.
 | 1024 | 1.5 GB | 14922 / 27040 | 55.2% | 19.1 GB | 4.4 |
 | 1600 | 2.4 GB | 17837 / 27040 | 66.0% | 14.5 GB | 1.2 |
 
+The 1600 slot t/s entry of 1.2 did not reproduce; see the correction below.
+
 Hit rate rises almost linearly with capacity, and extrapolating it reaches the
 official engine's 78.3% at about 3200 slots. That is the same slot count the
 official engine uses: 80 cache plus 8 prefetch slots per layer times 40 layers,
@@ -173,6 +182,46 @@ because 2.4 GB of expert bank exceeds the HTP session address window and the
 mapping cost lands on every layer. So the shared bank ceiling is 1024 slots per
 1.5 GB per 55%, and the gap to 78% is a backing layout problem, not a sizing one:
 it needs per layer backings (U6).
+
+**Correction: the collapse at 1600 slots and the address window claim above did
+not reproduce.** Two sentences of the first pass were wrong: the 1.2 t/s at 1600
+slots, and the reading that the shared bank stops at 1024 slots and needs U6 to
+pass 55%. Re-measured with the same command and the same pack, after the per
+layer partition experiment. All runs produced byte identical text, and the shared
+counters at 640, 1024 and 1600 reproduced the first pass exactly, so the two data
+sets are comparable:
+
+| slots | bank | hits / demands | hit rate | bytes read | Generation t/s |
+|---|---|---|---|---|---|
+| 1600 | 2400 MiB | 17837 / 27040 | 65.97% | 14.48 GB | 5.1 |
+| 3200 | 4800 MiB | 21902 / 27040 | 81.00% | 8.08 GB | 6.7, 6.5 |
+
+The 4.8 GB allocation runs, serves records at 81.0% hit rate and does not
+collapse: 5.1 t/s at 1600 and 6.7 t/s at 3200 against 5.2 to 5.3 at 1024. The
+t/s column is one sequential run each, so it proves no speedup, but the 1.2
+collapse is not a property of the bank size on this build. **The address window
+limit is therefore not established and capacity must not be planned around it.**
+A 3200 slot shared bank already exceeds the official engine's 78.3%, so the hit
+rate gap is closed and U6 is not needed for hit rate.
+
+What stops capacity at 3200 slots is memory, not the address window. At 3200
+slots the bank is 4800 MiB, the run uses 6286 of the 8192 MiB HTP0 arena (model
+1411 + context 4872 + compute 2), and system RAM has 5.0 GiB available at the
+lowest point of the run on a 15.60 GB phone. A 4800 slot bank (7.2 GB) does not
+fit. The per layer partition was measured at the same time and does not change
+this either: it gains 3.22 points at 16 slots per layer, 1.65 at 25, 1.11 at 40
+and loses 1.09 at 80, so it is not the lever. Full tables, the partition analysis
+and the memory numbers are in `docs/moe-bank-capacity.md`.
+
+**Why U7 is now the next node and U6 is deferred.** With hit rate at the
+reference engine's level, the remaining gap is throughput: 81.0% at 3200 slots
+decodes at about 6.5 t/s, while the reference engine decodes at 13.6 t/s at 78.3%
+without speculation. The prime suspect is the expert upload path: if it
+synchronizes the DSP once per layer, one token drains the pipeline 40 times.
+That mechanism is not confirmed yet; a step timing breakdown at 3200 slots is
+measuring it. U6 would only add capacity, and capacity cannot grow past 3200
+slots on this machine, so U6 stays deferred until the pipeline drain is gone and
+a larger bank is addressable on better hardware.
 
 The bytes column must not be read as flash traffic. Per token the four runs read
 456, 379, 306 and 232 MB, and take 244, 238, 227 and 833 ms, so the effective
