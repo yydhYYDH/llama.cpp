@@ -284,6 +284,59 @@ skels to `/data/local/tmp/lib` and pass `--hex-libhtp-dir /data/local/tmp/lib` t
 Confirm the domain in the startup log. A static CDSP device prints `domain=cdsp:3`; a device with a named NPU domain
 prints `domain=nsp<id>:<id>`. Both are correct, this is a device topology difference rather than a backend fault.
 
+## Sharing the devices between agents
+
+Two phones are attached and every agent shares them. A run that collides with
+another agent's run on the same phone produces numbers that mean nothing: the
+DSP is a single resource, and a second session fails with `open_shell failed
+for domain 3` followed by `user err 0x80000600`.
+
+`devlock` serializes runs. It lives in `/home/yydh/bin/devlock` and is modelled
+on the lock that already worked in the omni tree
+(`equiv-prep/run-equiv.sh`).
+
+```sh
+export PATH=/home/yydh/bin:$PATH
+
+devlock status                 # who holds what
+devlock acquire <serial> 600 <owner>   # 0 = acquired, 3 = busy after waiting
+devlock release <serial> <owner>
+
+# or wrap the whole run, which releases on exit even after a failure
+devlock run <serial> <owner> -- ./llama-bench -m model.gguf -p 64 -n 4 -r 2
+```
+
+Why `mkdir` and not `flock`: on the device `/system/bin/sh` is mksh and a file
+descriptor opened with `exec 8>file` is CLOEXEC there, so toybox `flock(1)`
+reads a closed descriptor and fails. The lock here is a host-side `mkdir(2)`,
+which is atomic and needs no descriptor.
+
+The lock never blocks work forever. It waits, prints `LOCK-BUSY`, and then
+continues: real mutual exclusion is scheduling between agents, the lock is only
+a signal. A lock whose holder process is gone is stolen.
+
+### Who uses which phone
+
+| phone | serial | who | why |
+|---|---|---|---|
+| canoe | `10AG9L1QAA003LR` | HTP v81 work | newest HTP, needed for arch-specific checks |
+| sun | `EP0110MZ0BB291368W` | everything else | HTP v79, fine for host-side and functional checks |
+
+Prefer `sun` unless the work needs v81. Before starting, also check for
+processes another agent started outside the lock:
+
+```sh
+adb -s <serial> shell 'ps -A -o NAME | grep -i llama'
+```
+
+Never kill another agent's process. Wait, or use the other phone.
+
+### Builds
+
+The machine has 14 GB of RAM shared by every agent. Cap the build at `-j 4`,
+and drop to `-j 2` if a build gets killed. Each worktree needs its own build
+directory.
+
 ### Transient session failures
 
 The NPU can reject a new session right after a large `adb push` or a heavy run, reporting `open_shell failed for
