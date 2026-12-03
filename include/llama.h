@@ -446,6 +446,8 @@ extern "C" {
         // [EXPERIMENTAL] Threads that read the external tiled expert records of one layer. 0 uses the default, 1 reads serially.
         uint32_t moe_io_threads;
 
+        // [EXPERIMENTAL] Read the external tiled expert shards without the page cache, which lets moe_io_threads overlap the reads.
+        bool moe_io_direct;
     };
 
     struct llama_model_tensor_override {

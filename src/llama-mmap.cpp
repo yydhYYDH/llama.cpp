@@ -207,6 +207,19 @@ struct llama_file::impl {
         }
     }
 
+    void pread_raw(void * ptr, size_t len, size_t offset) const {
+        if (len == 0) {
+            return;
+        }
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (offset & 0xffffffff);
+        ov.OffsetHigh = (DWORD) (offset >> 32);
+        DWORD to_read = 0;
+        if (len > MAXDWORD || !ReadFile(fp_win32, ptr, (DWORD) len, &to_read, &ov) || to_read != len) {
+            throw std::runtime_error(format("read error at offset %zu: %s", offset, GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+    }
+
     void read_raw_unsafe(void * ptr, size_t len) {
         if (len == 0) {
             return;
@@ -483,21 +496,105 @@ struct llama_file::impl {
         }
     }
 
-    void pread_raw(void * ptr, size_t len, size_t offset) const {
+    void pread_raw(void * ptr, size_t len, size_t offset) {
         if (len == 0) {
             return;
         }
         if ((size_t) (off_t) offset != offset) {
             throw std::runtime_error("read offset is out of range: " + fname);
         }
-        // a buffered stream has no positional read, so the position is saved and restored
-        const off_t saved = llama_mmap_ftell(fp);
-        if (saved == -1 || llama_mmap_fseek(fp, (off_t) offset, SEEK_SET) == -1) {
-            throw std::runtime_error("seek error: " + fname);
+        if (fd == -1) {
+            // a buffered stream has no usable descriptor, it takes the shared lock of the caller
+            const off_t saved = llama_mmap_ftell(fp);
+            if (saved == -1 || llama_mmap_fseek(fp, (off_t) offset, SEEK_SET) == -1) {
+                throw std::runtime_error("seek error: " + fname);
+            }
+            read_raw_unsafe(ptr, len); // non-const: it may fall back to a new stream
+            if (llama_mmap_fseek(fp, saved, SEEK_SET) == -1) {
+                throw std::runtime_error("seek error: " + fname);
+            }
+            return;
         }
-        const_cast<impl *>(this)->read_raw_unsafe(ptr, len);
-        if (llama_mmap_fseek(fp, saved, SEEK_SET) == -1) {
-            throw std::runtime_error("seek error: " + fname);
+
+        // direct I/O needs an aligned offset and length, so a partial record is staged
+        const size_t alignment = std::max<size_t>(read_alignment(), sizeof(void *));
+        const bool aligned = offset % alignment == 0 && len % alignment == 0 &&
+                reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+        if (aligned && alignment == read_alignment()) {
+            pread_raw_aligned(ptr, len, offset);
+            return;
+        }
+        const size_t aligned_offset = offset - offset % alignment;
+        const size_t aligned_length = (offset - aligned_offset + len + alignment - 1) / alignment * alignment;
+        void * raw = nullptr;
+        if (posix_memalign(&raw, alignment, aligned_length) != 0) {
+            throw std::runtime_error("failed to align an expert record buffer");
+        }
+        const std::unique_ptr<void, decltype(&free)> buffer(raw, free);
+        pread_raw_aligned(raw, aligned_length, aligned_offset);
+        std::memcpy(ptr, static_cast<const uint8_t *>(raw) + (offset - aligned_offset), len);
+    }
+
+    void pread_raw_aligned(void * ptr, size_t len, size_t offset) {
+        // direct I/O rejects a read past the end of the file and an unaligned length,
+        // so a tail read is rounded up and the bytes past the end are dropped
+        if (offset < size && len > size - offset) {
+            const size_t alignment = read_alignment();
+            const size_t padded = (size - offset + alignment - 1) / alignment * alignment;
+            void * raw = nullptr;
+            if (posix_memalign(&raw, alignment, padded) != 0) {
+                throw std::runtime_error("failed to align a tail read buffer");
+            }
+            const std::unique_ptr<void, decltype(&free)> buffer(raw, free);
+            std::memset(raw, 0, padded);
+            // the aligned read stops at the end of the file, which is the whole tail here
+            const size_t got = pread_raw_aligned_upto(raw, padded, offset);
+            if (got != size - offset) {
+                throw std::runtime_error("short tail read: " + fname);
+            }
+            std::memcpy(ptr, raw, size - offset);
+            if (len > size - offset) {
+                std::memset(static_cast<uint8_t *>(ptr) + (size - offset), 0, len - (size - offset));
+            }
+            return;
+        }
+        pread_raw_aligned_exact(ptr, len, offset);
+    }
+
+    size_t pread_raw_aligned_upto(void * ptr, size_t len, size_t offset) {
+        size_t bytes_read = 0;
+        while (bytes_read < len) {
+            const ssize_t ret = ::pread(fd, reinterpret_cast<char *>(ptr) + bytes_read, len - bytes_read,
+                    (off_t) (offset + bytes_read));
+            if (ret == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error(format("read error at offset %zu: %s", offset, strerror(errno)));
+            }
+            if (ret == 0) {
+                break;
+            }
+            bytes_read += (size_t) ret;
+        }
+        return bytes_read;
+    }
+
+    void pread_raw_aligned_exact(void * ptr, size_t len, size_t offset) {
+        size_t bytes_read = 0;
+        while (bytes_read < len) {
+            const ssize_t ret = ::pread(fd, reinterpret_cast<char *>(ptr) + bytes_read, len - bytes_read,
+                    (off_t) (offset + bytes_read));
+            if (ret == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error(format("read error at offset %zu: %s", offset, strerror(errno)));
+            }
+            if (ret == 0) {
+                throw std::runtime_error("unexpectedly reached end of file");
+            }
+            bytes_read += (size_t) ret;
         }
     }
 
@@ -686,9 +783,9 @@ int llama_file::file_id() const {
 }
 
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
-void llama_file::pread_raw(void * ptr, size_t len, size_t offset) const { pimpl->pread_raw(ptr, len, offset); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+void llama_file::pread_raw(void * ptr, size_t len, size_t offset) { pimpl->pread_raw(ptr, len, offset); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 

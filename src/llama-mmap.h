@@ -31,6 +31,9 @@ struct llama_file {
 
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
+    // Read at a file offset without moving the shared cursor. Thread safe only with direct I/O,
+    // a buffered file serializes the reads at the caller.
+    void pread_raw(void * ptr, size_t len, size_t offset);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 
@@ -38,9 +41,6 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
-    // read len bytes at offset; a buffered stream seeks and restores, a direct one needs aligned positions
-    void pread_raw(void * ptr, size_t len, size_t offset) const;
-
     bool has_direct_io() const;
 private:
     struct impl;

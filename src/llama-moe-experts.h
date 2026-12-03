@@ -69,7 +69,8 @@ public:
     // The backend pack function returns the tiled matrix size when both buffers are null.
     using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
 
-    llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack);
+    // direct_io reads the shards unbuffered, from aligned positions only
+    llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack, bool direct_io = false);
     ~llama_moe_tiled_experts();
 
     // Tiled byte offset and length of this tensor within a shard record.

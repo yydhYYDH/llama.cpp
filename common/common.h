@@ -622,6 +622,7 @@ struct common_params {
     std::string moe_experts_path;
     uint32_t moe_slot_bank = 0;
     uint32_t moe_io_threads = 0; // 0 uses the library default
+    bool moe_io_direct = false;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

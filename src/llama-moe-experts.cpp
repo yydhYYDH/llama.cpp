@@ -392,7 +392,7 @@ struct llama_moe_tiled_experts::impl {
         std::shared_ptr<const llama_moe_packed_shard> packed;
     };
 
-    impl(const llama_moe_experts & manifest, pack_fn pack) : n_expert(manifest.expert_count()) {
+    impl(const llama_moe_experts & manifest, pack_fn pack, bool direct_io) : n_expert(manifest.expert_count()) {
         if (manifest.layout() != llama_moe_experts_layout::hexagon_tiled || !pack) {
             throw std::invalid_argument("MoE tiled reader requires hexagon-tiled-v1 and a backend pack function");
         }
@@ -423,7 +423,7 @@ struct llama_moe_tiled_experts::impl {
                 throw std::runtime_error("Hexagon expert stride disagrees with checksum index: " + path.string());
             }
             record_shard.size = multiply_size(record_shard.stride, n_expert);
-            record_shard.file = std::make_unique<llama_file>(path.u8string().c_str(), "rb");
+            record_shard.file = std::make_unique<llama_file>(path.u8string().c_str(), "rb", direct_io);
             if (record_shard.file->size() != record_shard.size) {
                 throw std::runtime_error("invalid Hexagon tiled expert shard size: " + path.string());
             }
@@ -437,8 +437,8 @@ struct llama_moe_tiled_experts::impl {
     std::mutex mutex;
 };
 
-llama_moe_tiled_experts::llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack) :
-    pimpl(std::make_unique<impl>(manifest, pack)) {}
+llama_moe_tiled_experts::llama_moe_tiled_experts(const llama_moe_experts & manifest, pack_fn pack, bool direct_io) :
+    pimpl(std::make_unique<impl>(manifest, pack, direct_io)) {}
 
 llama_moe_tiled_experts::~llama_moe_tiled_experts() = default;
 
@@ -510,8 +510,9 @@ void llama_moe_tiled_experts::read_records(const std::string & tensor_name, cons
         }
     };
 
+    // threads only help on an unbuffered stream, a buffered one serializes the reads anyway
     const size_t workers = std::min<size_t>(threads == 0 ? 1 : threads, jobs.size());
-    if (workers <= 1) {
+    if (workers <= 1 || !shard.file->has_direct_io()) {
         run(0, 1);
     } else {
         std::vector<std::thread> pool;

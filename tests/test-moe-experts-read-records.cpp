@@ -118,6 +118,20 @@ int main() {
     reader.read_records(name, {}, 4, out);
     GGML_ASSERT(out.empty());
 
+    // the same batch over a direct stream gives the same bytes
+    {
+        llama_moe_tiled_experts direct(manifest, pack_size, true);
+        const std::vector<int32_t> batch = { 1, 0, 1 };
+        for (const size_t threads : { 0, 2 }) {
+            std::vector<std::vector<uint8_t>> got;
+            direct.read_records(name, batch, threads, got);
+            GGML_ASSERT(got.size() == batch.size());
+            for (size_t k = 0; k < batch.size(); ++k) {
+                GGML_ASSERT(got[k] == reference[batch[k]]);
+            }
+        }
+    }
+
     out.clear();
     rejects([&] { reader.read_records(name, { 0, experts }, 4, out); });
     rejects([&] { reader.read_records(name, { -1 }, 0, out); });
