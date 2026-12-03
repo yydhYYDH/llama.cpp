@@ -12,14 +12,15 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 | id | what | depends on | code | experiment |
 |---|---|---|---|---|
 | **U1a** | batch the expert record reads: one pass per shard, dedup, optional worker threads | - | ~120 | io: baseline vs batch, threads 0/1/2/4 |
-| **U1b** | overlapped read/compute inside one split: claim under lock, read outside, publish under lock | U1a | ~80 | io: per-layer latency, read time exposed on critical path |
+| ~~U1b~~ | overlapped read/compute inside one split | U1a | **0, closed** | none: a split carries no compute to overlap with |
 | **U2a** | persistent pinned bank + cross-step expert->slot map (resident hit skips the read) | U1a | ~150 | hit rate + bytes read per token, decode |
 | **U2b** | port slot manager (per-layer slots, pin, index heaps) + evict policy (lru/lfu/lfuN) | U2a | ~500 | hit rate + t/s vs U2a, several policy settings |
 | **U3** | make the bank capacity contract explicit: precise pre-read rejection, a logged clamp instead of a silent one, and lift the artificial `slots > n_expert` limit | U2b | ~150 | configs that used to be refused now run; before/after clamp logs; hits and evictions at the released capacity |
 | **U4a** | cross-layer prediction wiring: build the next layer's router top-k into layer N's graph, feed it through the unused `selected_experts_in` channel | U2a | ~100 | prediction hit rate; read time hidden |
-| **U4b** | prefetch worker: background read of predicted experts into resident slots, with claim/publish against `flush_sync` | U4a | ~200 | late-job rate, t/s |
+| ~~U4b~~ | prefetch worker: background read of predicted experts into host staging | U4a | ~200 | **closed, no gain:** +21% bytes, A/B neutral |
 | **U5** | io admission: foreground/background fifo, budget, cancel | U4b | ~300 | t/s under IO pressure; cancellation on abort |
 | ~~H1~~ | diff `hmx-mm-kernels-tiled.h` against this fork's fp/int split headers | - | **0, closed** | none (zero-change node, green device gate) |
+| **U6** | elastic window: per-layer decode backings so a slot only holds one layer's records and the mapping window follows the active layer | U2b | ~800+ | device: hit rate and t/s at 3200 slots vs the 1024 slot single bank ceiling |
 | **H2** | unified HTP mm dispatch (`htp-mm-dispatch.h`), fusing five moe-exp PRs into one criterion | - | ~200 | device: t/s across row counts 1..64, HVX vs HMX crossover |
 | **H3** | graph fusion on HTP | H2 | ~300 | device: operator count + t/s |
 | **H4** | bank-aware `mul_mat_id`: add the bank base offset into the expert index so a resident bank needs no per-expert copy | U2a | ~200 | device: t/s of a hit step, plus bytes memcpy'd per token |
@@ -27,26 +28,27 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 Not migrated: `slot-state`, `slot-cache`, `unmap-state` (~1800 lines). They are
 not wired into the moe-exp runtime either - `slot.cpp` does not include them and
 `src/CMakeLists.txt` compiles only `llama-moe-slot.cpp`. The elastic window
-(the 10 hexagon files in the `(b)` class) is out of scope unless slab release is
-wanted.
+(the 10 hexagon files in the `(b)` class) is out of scope, but the capacity sweep
+below shows that it is the only known way past the 55% hit rate of the shared
+bank, so it is recorded as U6 rather than dropped.
 
 ## DAG
 
 ```
-                       +--> U1b
-      U1a ------------+
-                       +--> U2a --+--> U2b --> U3
-                                  |
-                                  +--> U4a --> U4b --> U5
-                                  |
-                                  +--> H4
+      U1a -----------> U2a --+--> U2b --> U3 --> U6
+                             |
+                             +--> U4a (closed with U4b)
+                             |
+                             +--> H4
 
       H2 --> H3
 
   (H2..H3 are independent of U1..U5)
 ```
 
-Critical path for the host side: `U1a -> U2a -> U4a -> U4b -> U5`.
+Critical path for the host side: `U1a -> U2a -> U2b -> U3 -> U6`. U1b and U4b
+are closed; they were both attempts to hide the read behind compute, and the
+capacity sweep below shows the read is not the binding constraint.
 
 ## Why U2a is a node of its own
 
@@ -124,6 +126,75 @@ helpers. Runtime confirms the fusion fires: 413 `MUL_MAT+ADD`, 343 `RMS_NORM+MUL
 and 46 `MUL_MAT_NX_SWIGLU` in one run on canoe, the last being a fork-only fusion.
 
 So the fusion layer here is a superset for everything this migration touches.
+
+**U1b closed: a split carries no compute to overlap with.** The supply hook is
+`callback_post_split` (`ggml-backend.cpp:2373`), which runs after the split's
+compute. The split that carries `ffn_moe_slots` is a CPU split
+(`llama-graph.cpp:2642-2645`), its input comes from HTP, the CPU backend has no
+`cpy_tensor_async` (`ggml-cpu.cpp:200`), so `ggml_backend_synchronize(input_backend)`
+(`ggml-backend.cpp:2214`) drains the DSP before that split runs. `prepare()` is
+therefore called with the DSP idle and the host single threaded: no compute is in
+flight to hide a read behind. Measured at slots=320, `-ub 1`: prepare read 312 ms
+of a 724 ms step (43%), upload 24 ms (3.3%). Hiding the read needs a prediction
+and a background reader, which is U4b - and U4b shows that hiding it does not pay.
+
+**U4b closed: staging predicted reads cannot pay off.** The code is on branch
+`feat/u4b-prefetch` and stays out of main; it is off unless `LLAMA_MOE_PREFETCH`
+is set. With prediction on (depth 1) the graph predicts 81.29% of the next ids
+(3315 predictions, 26520 ids, 21557 matched), and the staging worker covered 76%
+of the demand reads with 12% late. But the wrong predictions cost extra reads:
+the run read 21% more bytes than the same run without staging, and the hidden
+read time does not pay for them, so the interleaved A/B at slots=320 is neutral.
+Prefetch that writes into a resident window instead of host staging would turn
+the reads into later hits and reduce bytes; host staging cannot.
+
+**Capacity sweep: the shared bank tops out at 55% hit rate.** Canoe, MiniCPM Q3
+pack, `-ub 1 -b 1 -c 512 --temp 0 --seed 42 -n 64`, default lru policy. Hit rate
+and bytes are bank counters, so they carry no run to run noise; the t/s column is
+one sequential run each.
+
+| slots | bank | hits / demands | hit rate | bytes read | Generation t/s |
+|---|---|---|---|---|---|
+| 320 | 480 MB | 8915 / 27040 | 33.0% | 28.5 GB | 4.1 |
+| 640 | 960 MB | 11990 / 27040 | 44.3% | 23.7 GB | 4.2 |
+| 1024 | 1.5 GB | 14922 / 27040 | 55.2% | 19.1 GB | 4.4 |
+| 1600 | 2.4 GB | 17837 / 27040 | 66.0% | 14.5 GB | 1.2 |
+
+Hit rate rises almost linearly with capacity, and extrapolating it reaches the
+official engine's 78.3% at about 3200 slots. That is the same slot count the
+official engine uses: 80 cache plus 8 prefetch slots per layer times 40 layers,
+4800 MiB of decode arena, 71 MB read per token. 1600 slots collapses the t/s
+because 2.4 GB of expert bank exceeds the HTP session address window and the
+mapping cost lands on every layer. So the shared bank ceiling is 1024 slots per
+1.5 GB per 55%, and the gap to 78% is a backing layout problem, not a sizing one:
+it needs per layer backings (U6).
+
+The bytes column must not be read as flash traffic. Per token the four runs read
+456, 379, 306 and 232 MB, and take 244, 238, 227 and 833 ms, so the effective
+rate falls from 1.87 to 1.35 GB/s while the bytes fall 33%. A 15.7 GB pack on a
+15 GB phone is mostly served by the page cache. Bytes read drops 33% but the
+decode time drops 7%: **the end to end speedup is not established**. An
+interleaved A/B of slots 256 against 320 measured +11% mean with a 95% CI that
+contains zero, which is the same reading from an independent measurement.
+
+One observation stays unexplained and is recorded as risk, not as a defect: with
+the same ubatch and prompt, outputs cluster by capacity range (slots 1024 and
+1025 give one text, 1600 and 2048 give another, both deterministic). A defect
+would need a dense model control run with the same harness before anyone claims
+one.
+
+**Tool defect: PPL gates need `-b 1`.** This fork's `llama-perplexity` is broken
+for `-b > 1`: a dense qwen2.5-0.5b on the CPU (`-ngl 0`, no external experts)
+gives PPL 7.0895 at `-b 1`, 102098.1 at `-b 32` and 214785.1 at `-b 512`. Every
+PPL number for this subsystem must come from a `-b 1` run, and every device
+number in this document was measured at `-ub 1` with the external MoE ubatch
+clamp active. Numbers from any other batch shape are not comparable.
+
+**Method note.** Before calling a measurement a defect, prove the tool with a
+dense control. Four mechanism guesses about this bank were discarded in a row
+(cross layer prepare order, several layers per split, an in-flight overwrite,
+and a capacity dependent supply bug); none survived, and the time went into them
+because the harness output was trusted before the harness was.
 
 ## Experiment policy
 
