@@ -43,6 +43,7 @@
 
 /tags
 /.build/
+/CMakeUserPresets.json
 /build*
 /release
 /debug
