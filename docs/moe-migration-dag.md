@@ -18,7 +18,7 @@ claims of that plan did not survive verification; see `## Corrections` at the en
 | **U3** | make the bank capacity contract explicit: precise pre-read rejection, a logged clamp instead of a silent one, and lift the artificial `slots > n_expert` limit | U2b | ~150 | configs that used to be refused now run; before/after clamp logs; hits and evictions at the released capacity |
 | **U4a** | cross-layer prediction wiring: build the next layer's router top-k into layer N's graph, feed it through the unused `selected_experts_in` channel | U2a | ~100 | prediction hit rate; read time hidden |
 | ~~U4b~~ | prefetch worker: background read of predicted experts into host staging | U4a | ~200 | **closed, no gain:** +21% bytes, A/B neutral |
-| **U5** | io admission: foreground/background fifo, budget, cancel | U4b | ~300 | t/s under IO pressure; cancellation on abort |
+| ~~U5~~ | io admission: foreground/background fifo, budget, cancel | U4b | **0, closed** | none: it admits background reads, and U4b closed without a background reader |
 | ~~H1~~ | diff `hmx-mm-kernels-tiled.h` against this fork's fp/int split headers | - | **0, closed** | none (zero-change node, green device gate) |
 | **U6** | elastic window: per-layer decode backings so a slot only holds one layer's records and the mapping window follows the active layer | U2b | ~800+ | device: hit rate and t/s at 3200 slots vs the 1024 slot single bank ceiling |
 | **H2** | unified HTP mm dispatch (`htp-mm-dispatch.h`), fusing five moe-exp PRs into one criterion | - | ~200 | device: t/s across row counts 1..64, HVX vs HMX crossover |
@@ -147,6 +147,11 @@ the run read 21% more bytes than the same run without staging, and the hidden
 read time does not pay for them, so the interleaved A/B at slots=320 is neutral.
 Prefetch that writes into a resident window instead of host staging would turn
 the reads into later hits and reduce bytes; host staging cannot.
+
+U5 closed with U4b. It schedules a background reader against the foreground demand
+reads; with no background reader there is nothing to admit, budget or cancel. The row
+stays as the step that becomes real again if a reader ever prefetches into resident
+slots instead of host memory.
 
 **Capacity sweep: the shared bank tops out at 55% hit rate.** Canoe, MiniCPM Q3
 pack, `-ub 1 -b 1 -c 512 --temp 0 --seed 42 -n 64`, default lru policy. Hit rate
