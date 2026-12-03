@@ -64,6 +64,12 @@ private:
     std::unordered_map<std::string, llama_moe_experts_entry> entries;
 };
 
+// One tensor of a shard record, at its byte offset inside that record.
+struct llama_moe_tiled_part {
+    size_t offset = 0;
+    size_t size   = 0;
+};
+
 class llama_moe_tiled_experts {
 public:
     // The backend pack function returns the tiled matrix size when both buffers are null.
@@ -75,6 +81,16 @@ public:
 
     // Tiled byte offset and length of this tensor within a shard record.
     std::pair<size_t, size_t> tensor_span(const std::string & tensor_name) const;
+
+    // The parts of a shard record in increasing file offset, so a caller can place them
+    // in one destination record of its own.
+    std::vector<llama_moe_tiled_part> shard_parts(const std::string & tensor_name) const;
+
+    // Read the records straight into caller memory. dest[k] holds one destination per
+    // part of shard_parts(), in that order, and must hold exactly part.size bytes.
+    // Records that repeat are read once. On failure out is unspecified.
+    void read_records_into(const std::string & tensor_name, const std::vector<int32_t> & experts, size_t threads,
+            const std::vector<std::vector<uint8_t *>> & dest);
 
     // Read the entire record from the named tensor's shard. On failure, leave out unchanged.
     void read_record(const std::string & tensor_name, int32_t expert, std::vector<uint8_t> & out);

@@ -403,6 +403,11 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
+    // pread on a buffered stream takes the shared cursor, so only direct IO overlaps
+    bool pread_parallel() const {
+        return has_direct_io();
+    }
+
     ~impl() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
@@ -458,6 +463,11 @@ struct llama_file::impl {
         seek(0, SEEK_END);
         size = tell();
         seek(0, SEEK_SET);
+#ifdef __linux__
+        // a second descriptor keeps pread off the shared stream cursor, so readers
+        // that run in several threads do not move it under each other
+        pread_fd = open(fname.c_str(), O_RDONLY);
+#endif
     }
 
     impl(FILE * file) : fname("(file*)"), owns_fp(false) {
@@ -504,7 +514,27 @@ struct llama_file::impl {
             throw std::runtime_error("read offset is out of range: " + fname);
         }
         if (fd == -1) {
-            // a buffered stream has no usable descriptor, it takes the shared lock of the caller
+#ifdef __linux__
+            if (pread_fd != -1) {
+                size_t done = 0;
+                while (done < len) {
+                    const ssize_t ret = ::pread(pread_fd, reinterpret_cast<char *>(ptr) + done, len - done,
+                            (off_t) (offset + done));
+                    if (ret == -1) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        throw std::runtime_error(format("read error at offset %zu: %s", offset, strerror(errno)));
+                    }
+                    if (ret == 0) {
+                        throw std::runtime_error("unexpectedly reached end of file");
+                    }
+                    done += (size_t) ret;
+                }
+                return;
+            }
+#endif
+            // a buffered stream without a descriptor takes the shared lock of the caller
             const off_t saved = llama_mmap_ftell(fp);
             if (saved == -1 || llama_mmap_fseek(fp, (off_t) offset, SEEK_SET) == -1) {
                 throw std::runtime_error("seek error: " + fname);
@@ -732,7 +762,15 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    // pread keeps its own position, so several threads may read at once
+    bool pread_parallel() const {
+        return fd != -1 || pread_fd != -1;
+    }
+
     ~impl() {
+        if (pread_fd != -1) {
+            close(pread_fd);
+        }
         if (fd != -1) {
             close(fd);
         } else if (fp && owns_fp) {
@@ -740,6 +778,9 @@ struct llama_file::impl {
         }
     }
     int fd = -1;
+#ifdef __linux__
+    int pread_fd = -1;
+#endif
     std::string fname;
 #endif
 
@@ -766,6 +807,8 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+
+bool llama_file::pread_parallel() const { return pimpl->pread_parallel(); }
 
 int llama_file::file_id() const {
 #ifdef _WIN32
