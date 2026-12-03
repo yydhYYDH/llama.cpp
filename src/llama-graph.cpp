@@ -1601,6 +1601,7 @@ void llm_graph_result::reset() {
     t_sampling_all.clear();
     t_moe_ids.clear();
     moe_slot_ids.clear();
+    moe_predict_ids.clear();
 
     params = {};
 
@@ -2341,6 +2342,140 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+llm_graph_moe_select llm_graph_build_moe_select(
+        ggml_context   * ctx0,
+        ggml_tensor    * logits,
+        ggml_tensor    * exp_probs_b,
+        ggml_tensor    * selected_experts_in,
+             llm_arch    arch,
+               int64_t   n_expert,
+               int64_t   n_expert_used,
+               int64_t   n_tokens,
+               int64_t   n_expert_groups,
+               int64_t   n_group_used,
+llama_expert_gating_func_type gating_op,
+    const llm_graph_moe_tag * tag) {
+    auto cb = [&](ggml_tensor * cur, const char * name) {
+        if (tag != nullptr) {
+            (*tag)(cur, name);
+        }
+    };
+
+    ggml_tensor * probs = nullptr;
+    switch (gating_op) {
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+            {
+                probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
+            } break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+            {
+                probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
+            } break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+            {
+                probs = logits; // [n_expert, n_tokens]
+            } break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
+            {
+                probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits)); // [n_expert, n_tokens]
+            } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+    cb(probs, "ffn_moe_probs");
+
+    // add experts selection bias - introduced in DeepSeek V3
+    // leave probs unbiased as it's later used to get expert weights
+    ggml_tensor * selection_probs = probs;
+    if (exp_probs_b != nullptr) {
+        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        cb(selection_probs, "ffn_moe_probs_biased");
+    }
+
+    // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
+    // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
+    if (arch == LLM_ARCH_LLAMA4) {
+        selection_probs = logits;
+    }
+
+    if (arch == LLM_ARCH_GROVEMOE) {
+        selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
+        cb(selection_probs, "ffn_moe_probs_biased");
+    }
+
+    // select top n_group_used expert groups
+    // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
+    if (n_expert_groups > 1 && n_tokens > 0) {
+        const int64_t n_exp_per_group = n_expert / n_expert_groups;
+
+        // organize experts into n_expert_groups
+        ggml_tensor * selection_groups = ggml_reshape_3d(ctx0, selection_probs, n_exp_per_group, n_expert_groups, n_tokens); // [n_exp_per_group, n_expert_groups, n_tokens]
+
+        ggml_tensor * group_scores = ggml_argsort_top_k(ctx0, selection_groups, 2); // [2, n_expert_groups, n_tokens]
+        group_scores = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, selection_groups, 1, selection_groups->ne[0], selection_groups->ne[1], selection_groups->ne[2]), group_scores); // [1, 2, n_expert_groups, n_tokens]
+
+        // get top n_group_used expert groups
+        group_scores = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2], group_scores->ne[3])); // [1, n_expert_groups, n_tokens]
+        group_scores = ggml_reshape_2d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2]); // [n_expert_groups, n_tokens]
+
+        ggml_tensor * expert_groups = ggml_argsort_top_k(ctx0, group_scores, n_group_used); // [n_group_used, n_tokens]
+        cb(expert_groups, "ffn_moe_group_topk");
+
+        // mask out the other groups
+        selection_probs = ggml_get_rows(ctx0, selection_groups, expert_groups); // [n_exp_per_group, n_group_used, n_tokens]
+        selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
+        selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens); // [n_expert, n_tokens]
+        cb(selection_probs, "ffn_moe_probs_masked");
+    }
+
+    // select experts
+    ggml_tensor * selected_experts = selected_experts_in;
+    if (selected_experts == nullptr) {
+        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        cb(selected_experts->src[0], "ffn_moe_argsort");
+    }
+    cb(selected_experts, "ffn_moe_topk");
+
+    return { probs, selection_probs, selected_experts };
+}
+
+llm_graph_moe_select llm_graph_context::build_moe_select(
+        ggml_tensor * logits,
+        ggml_tensor * exp_probs_b,
+        ggml_tensor * selected_experts_in,
+            int64_t   n_expert,
+            int64_t   n_expert_used,
+            int64_t   n_tokens,
+llama_expert_gating_func_type gating_op,
+                int   il,
+               bool   tag) const {
+    const llm_graph_moe_tag tag_fn = [&](ggml_tensor * cur, const char * name) {
+        cb(cur, name, il);
+    };
+
+    return llm_graph_build_moe_select(ctx0, logits, exp_probs_b, selected_experts_in, model.arch,
+            n_expert, n_expert_used, n_tokens, hparams.n_expert_groups, hparams.n_group_used,
+            gating_op, tag ? &tag_fn : nullptr);
+}
+
+ggml_tensor * llm_graph_build_moe_predict(
+        ggml_context   * ctx0,
+        ggml_tensor    * logits,
+        ggml_tensor    * exp_probs_b,
+             llm_arch    arch,
+               int64_t   n_expert,
+               int64_t   n_expert_used,
+               int64_t   n_tokens,
+               int64_t   n_expert_groups,
+               int64_t   n_group_used,
+llama_expert_gating_func_type gating_op) {
+    const llm_graph_moe_select select = llm_graph_build_moe_select(ctx0, logits, exp_probs_b, nullptr, arch,
+            n_expert, n_expert_used, n_tokens, n_expert_groups, n_group_used, gating_op, nullptr);
+
+    // the host reads the ids back, so they must be contiguous
+    return ggml_cont(ctx0, select.selected_experts);
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2426,80 +2561,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits_biased", il);
     }
 
-    ggml_tensor * probs = nullptr;
-    switch (gating_op) {
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
-            {
-                probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
-            } break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
-            {
-                probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
-            } break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
-            {
-                probs = logits; // [n_expert, n_tokens]
-            } break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
-            {
-                probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits)); // [n_expert, n_tokens]
-            } break;
-        default:
-            GGML_ABORT("fatal error");
-    }
-    cb(probs, "ffn_moe_probs", il);
-
-    // add experts selection bias - introduced in DeepSeek V3
-    // leave probs unbiased as it's later used to get expert weights
-    ggml_tensor * selection_probs = probs;
-    if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
-        cb(selection_probs, "ffn_moe_probs_biased", il);
-    }
-
-    // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
-    // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
-    if (arch == LLM_ARCH_LLAMA4) {
-        selection_probs = logits;
-    }
-
-    if (arch == LLM_ARCH_GROVEMOE) {
-        selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
-        cb(selection_probs, "ffn_moe_probs_biased", il);
-    }
-
-    // select top n_group_used expert groups
-    // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
-        const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
-
-        // organize experts into n_expert_groups
-        ggml_tensor * selection_groups = ggml_reshape_3d(ctx0, selection_probs, n_exp_per_group, hparams.n_expert_groups, n_tokens); // [n_exp_per_group, n_expert_groups, n_tokens]
-
-        ggml_tensor * group_scores = ggml_argsort_top_k(ctx0, selection_groups, 2); // [2, n_expert_groups, n_tokens]
-        group_scores = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, selection_groups, 1, selection_groups->ne[0], selection_groups->ne[1], selection_groups->ne[2]), group_scores); // [1, 2, n_expert_groups, n_tokens]
-
-        // get top n_group_used expert groups
-        group_scores = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2], group_scores->ne[3])); // [1, n_expert_groups, n_tokens]
-        group_scores = ggml_reshape_2d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2]); // [n_expert_groups, n_tokens]
-
-        ggml_tensor * expert_groups = ggml_argsort_top_k(ctx0, group_scores, hparams.n_group_used); // [n_group_used, n_tokens]
-        cb(expert_groups, "ffn_moe_group_topk", il);
-
-        // mask out the other groups
-        selection_probs = ggml_get_rows(ctx0, selection_groups, expert_groups); // [n_exp_per_group, n_group_used, n_tokens]
-        selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
-        selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens); // [n_expert, n_tokens]
-        cb(selection_probs, "ffn_moe_probs_masked", il);
-    }
-
-    // select experts
-    ggml_tensor * selected_experts = selected_experts_in;
-    if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
-    }
-    cb(selected_experts, "ffn_moe_topk", il);
+    const llm_graph_moe_select select = build_moe_select(logits, exp_probs_b, selected_experts_in,
+            n_expert, n_expert_used, n_tokens, gating_op, il, true);
+    ggml_tensor * probs = select.probs;
+    ggml_tensor * selected_experts = select.selected_experts;
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
@@ -2578,6 +2643,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(external_slots, "ffn_moe_slots", il);
         ggml_backend_sched_set_tensor_backend(sched, external_slots, backend_cpu);
         res->moe_slot_ids.emplace(external_slots, il);
+    }
+
+    // predict the router of a later layer, recorded for the prefetch of its experts
+    if (cparams.moe_predict_depth > 0 && n_tokens == 1 && il >= 0) {
+        for (int d = 1; d <= cparams.moe_predict_depth; ++d) {
+            const int64_t target = il + d;
+            if (target >= n_layer) {
+                break;
+            }
+
+            const auto & layer = model.layers[target];
+            if (layer.ffn_gate_inp == nullptr || layer.ffn_gate_inp->ne[0] != n_expert || layer.ffn_gate_inp->ne[1] != n_embd) {
+                continue;
+            }
+            if (!model.is_external_expert(layer.ffn_down_exps)) {
+                continue;
+            }
+
+            ggml_tensor * pred_logits = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
+            if (layer.ffn_gate_inp_b != nullptr) {
+                pred_logits = ggml_add(ctx0, pred_logits, layer.ffn_gate_inp_b);
+            }
+
+            ggml_tensor * predicted = llm_graph_build_moe_predict(ctx0, pred_logits, layer.ffn_exp_probs_b, arch,
+                    n_expert, n_expert_used, n_tokens, hparams.n_expert_groups, hparams.n_group_used, gating_op);
+            cb(predicted, "ffn_moe_predict", il);
+            ggml_backend_sched_set_tensor_backend(sched, predicted, backend_cpu);
+            ggml_build_forward_expand(gf, predicted);
+            res->moe_predict_ids.emplace(predicted, (int32_t) target);
+        }
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

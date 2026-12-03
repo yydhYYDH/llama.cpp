@@ -318,6 +318,11 @@ private:
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
     static ggml_status sched_supply_experts(ggml_backend_t backend, ggml_cgraph * graph, void * user_data);
 
+    // cross-layer expert prediction, see llm_graph_result::moe_predict_ids
+    void moe_predict_begin();
+    void moe_predict_read(int32_t layer, ggml_tensor * tensor);
+    void moe_predict_match(int32_t layer);
+
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
@@ -352,6 +357,15 @@ private:
     std::vector<int32_t> moe_route_ids;
     std::vector<int32_t> moe_route_slots;
     bool moe_supply_failed = false;
+
+    // predicted ids of a target layer, kept until that layer is supplied in the same graph run
+    std::map<int32_t, std::vector<int32_t>> moe_predict_pending;
+    std::map<int32_t, int32_t> moe_predict_supplied; // target layer -> graph run that supplied it
+    int32_t moe_predict_epoch = 0;
+    int64_t moe_predict_n_read    = 0;
+    int64_t moe_predict_n_ids     = 0;
+    int64_t moe_predict_n_matched = 0;
+    int64_t moe_predict_n_late    = 0;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
