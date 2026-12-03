@@ -191,8 +191,10 @@ no longer the limit for hit rate either way.
 
 ## Memory: where the capacity ceiling is
 
-The bank is allocated on HTP0 and its pages come out of the same RAM pool as
-everything else. Both figures are from the memory breakdown line of the runs:
+First measured with the default mbuf, corrected below. The bank is allocated on
+HTP0 and its pages come out of the same RAM pool as everything else. Both figures
+are from the memory breakdown line of the runs and are the default mbuf
+occupancies:
 
 | slots | bank | HTP0 breakdown (MiB) | HTP0 used | share of arena |
 |---|---|---|---|---|
@@ -208,10 +210,18 @@ System RAM is 15.60 GB in total: `MemAvailable` was 11.55 GiB before the run,
 5.00 GiB at the lowest sample during it, and 8.50 GiB after exit, so the run costs
 about 6.5 GB of the phone's RAM in total.
 
-**The HTP0 arena is 8192 MiB. 3200 slots uses 76.7% of it, and a 4800 slot bank
-(7.2 GB) necessarily overflows it. With system RAM down to 5.0 GiB available
-during the run, 3200 slots is the ceiling of this machine.** Capacity therefore
-cannot close the remaining throughput gap; the pipeline work has to.
+The first reading of these two rows said "3200 slots is the ceiling of this
+machine, because a 4800 slot bank necessarily overflows the 8192 MiB arena". That
+was wrong, and the reason is the mbuf default: the 512 MiB `GGML_HEXAGON_MBUF`
+default caps one bank buffer at 1024 slots, so none of these runs was allowed to
+try a bigger bank. Raising the default makes the arena figure a reporting number,
+not a wall: with `GGML_HEXAGON_MBUF=4G` a 4800 slot bank (7200 MiB, 7.2 GB) runs
+at 5.83 t/s with zero evictions (see "Allocating past 3200 slots"). The ceiling
+is therefore configurable, not a hardware wall, and what remains at 4800 slots is
+system RAM: a 6400 slot bank needs `GGML_HEXAGON_VMEM=8G` and decodes at 2.72 t/s
+because it pushes the page cache out, and an 8000 slot bank produced no output on
+this 15.6 GB phone. Capacity therefore cannot close the remaining throughput gap;
+the pipeline work has to.
 
 ## Harness baselines
 
