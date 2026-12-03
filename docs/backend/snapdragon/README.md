@@ -319,11 +319,18 @@ a signal. A lock whose holder process is gone is stolen.
 
 | phone | serial | who | why |
 |---|---|---|---|
-| canoe | `10AG9L1QAA003LR` | HTP v81 work | newest HTP, needed for arch-specific checks |
-| sun | `EP0110MZ0BB291368W` | everything else | HTP v79, fine for host-side and functional checks |
+| canoe | `10AG9L1QAA003LR` | MoE expert pack work | the only phone that holds the 15 GB tiled expert pack, and it has 10 GB free |
+| sun | `EP0110MZ0BB291368W` | everything else | 211 GB free, HTP v79 is enough for kernel and fusion checks |
 
-Prefer `sun` unless the work needs v81. Before starting, also check for
-processes another agent started outside the lock:
+The split follows where the data lives, not the HTP version: the expert pack
+cannot be copied to the other phone, and the phone that holds it is nearly full.
+Borrow the other phone only by announcing it on the shared task first.
+
+After a `adb push`, wait 10 to 40 seconds before the first run: a push leaves
+the DSP in a state where the next session open fails with `0x80000600`. This is
+the transient failure described above, not a regression.
+
+Before starting, also check for processes another agent started outside the lock:
 
 ```sh
 adb -s <serial> shell 'ps -A -o NAME | grep -i llama'
@@ -334,8 +341,8 @@ Never kill another agent's process. Wait, or use the other phone.
 ### Builds
 
 The machine has 14 GB of RAM shared by every agent. Cap the build at `-j 4`,
-and drop to `-j 2` if a build gets killed. Each worktree needs its own build
-directory.
+and drop to `-j 2` if `free -g` shows less than 2 GB available. Each worktree
+needs its own build directory.
 
 ### Transient session failures
 
