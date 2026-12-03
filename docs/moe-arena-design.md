@@ -301,7 +301,9 @@ is also DSP-idle. Cutting it changes the constant, not the shape.
 Nothing here is proven end to end. Each item is marked with what backs it.
 
 **4.1 Bytes per token differ, and the reported hit rates are not comparable.
-(reference docs + our docs; needs a direct measurement)**
+(REFUTED by the measurement in 6.1: the official engine reads 2.09x MORE bytes
+per decode step than this fork, at a 13.4 point worse hit rate. Kept for the
+record of what the published numbers suggested.)**
 
 - Reference, from its own logs, quoted in `docs/moe-bank-capacity.md` of this
   fork: "80 cache plus 8 prefetch slots per layer times 40 layers, 4800 MiB of
@@ -506,9 +508,10 @@ Why this is the minimum and not the arena:
    slightly worse than the shared bank at 3200 slots
    (`docs/moe-bank-capacity.md`: -1.09 points, +5.7% bytes).
 
-**The one thing to do first, before any code:** measure bytes and records per
-token on both engines with the same counter definition, same prompt, same pack,
-same 3200 slots. Concretely:
+**The adjudication asked for here was measured on 2026-12-04; see section 6.1.**
+Short version: the official engine reads 2.09x more bytes per decode step than
+this fork at the same slot count and still finishes 1.71x faster, so residency is
+not the gap. The instruction below is kept as the record of what was asked:
 
 - this fork: `stats.bytes_read` and per-layer `misses` from
   `llama_moe_tiled_bank`, divided by generated tokens, at 3200 slots;
@@ -535,18 +538,123 @@ stays deferred, and 5.2 stays unwritten until a device has the RAM.
 
 ---
 
+## 6.1 Adjudication measurement (2026-12-04): residency is not the gap
+
+One run of the official engine, on Canoe, same pack, same prompt, same `-n 64`,
+batch shape matched to ours (`-c 512 -b 8 -ub 1`), prefetch and matmul_split off:
+
+```
+sh /data/local/tmp/u3ref/ref2ub1.sh     # SPEC=0 WINDOW=80 PREFETCH=0 REFRESH=0 N=64
+  -c 512 -b 8 -ub 1   (only the batch/context line differs from ref2.sh)
+
+[moe-ssd] decode-cache: on cache=80 + prefetch=0 slots/layer x 40 layers = 3200 slots
+          (4800 MiB, independent decode arena, prefill bank resident)
+[moe-ssd] O_DIRECT: on (alignment probe passed; reads into 4 KiB aligned scratch,
+          then memcpy to the slot)
+[moe-ssd] init pack=on pack_layers=40/40 ... io_threads=8 stride0=1572864 preadv=on
+[moe-ssd] total[decode]: miss=5241 bytes=7861.5 MiB pread=13180ms
+[moe-ssd] total[final]:  miss=5427 bytes=8140.5 MiB pread=13558ms
+slot print_timing: eval time = 6095.34 ms / 64 tokens (95.24 ms per token, 10.50 t/s)
+```
+
+This reproduces the 10.50 tok/s of the comparison exactly (95.24 ms/token), so it
+is the same configuration that produced the 2.08x.
+
+Both engines count one full packed `(layer, expert)` record per miss, and on this
+pack that record is 1572864 B = 1.5 MiB exactly. The official's own counter obeys
+that to the last digit: 5241 x 1.5 MiB = 7861.5 MiB.
+
+| per decode step, 320 demands (-ub 1, top 8, 40 layers) | ours, shared 3200 | official, window 80 | ratio |
+|---|---:|---:|---:|
+| records read | 39.2 | 81.9 | official 2.09x more |
+| bytes read | 61.6 MB | 128.8 MB | official 2.09x more |
+| hit rate (1 - records/320) | 87.8% | 74.4% | ours 13.4 points better |
+| read wall per step | 71.6 ms (serial, buffered, staging + CRC) | not printed per step; ~69 ms estimated from pread sum 206 ms/step at the log's parallelism of about 3 | similar wall, 2.1x more bytes |
+| read rate | 0.86 GB/s | 1.35 GB/s end to end (1.3 to 2.3 GB/s in the log) | official 1.6 to 2.7x better |
+| step total | 162.5 ms | 95.24 ms | 1.71x |
+
+Ours is P1's step profile (61.6 MB in 71.56 ms, 23.7 read calls per step). The
+official's per-step figures are cumulative decode counters divided by 64.
+
+### Verdicts on (a), (b), (c)
+
+- **(b) ruled out.** Both sides count one 1.5 MiB packed span per miss. Neither
+  counts per family: our increment sits outside the family loop
+  (`src/llama-moe-tiled-bank.cpp:301`), theirs adds `tiled.stride` once
+  (`src/llama-moe-slot.cpp:11695`).
+- **(a) found, and it is ours.** The bank counters are cumulative over the whole
+  process, and `-n 64` runs 20 prompt forwards plus 65 decode forwards at
+  `-ub 1`, i.e. 85 forwards, while the docs divided the total by 64 generated
+  tokens. The correct per-forward figure is 95.1 MB (60.4 records); the
+  126 MB/token in `docs/moe-migration-dag.md` and `docs/moe-bank-capacity.md` is
+  inflated by 85/64 = 1.33x. Per *decode* step ours reads 61.6 MB (39.2
+  records), which is where the 87.8% hit rate comes from and it agrees with the
+  counter set exactly.
+- **(c) dead, and it is the opposite of what was assumed.** The official engine
+  does not reside better. At the same slot count, same batch shape, it misses
+  2.09x more records per step than this fork. Its published 78.3% is not the hit
+  rate of this run either; this run measures 74.4%.
+
+### What that does to the decision
+
+The official engine reads **2.09x more bytes per step than we do and finishes in
+0.586x the time**. No residency, partition, or capacity change can produce a
+speedup from that position: we would be optimizing the smaller number. So the
+remaining 67.3 ms per step cannot be bytes, and it is not the 0.04 ms upload
+flush either.
+
+It also cannot be the unavoidable DSP compute alone. At our read rate the
+official's 128.8 MB would take 150 ms, i.e. well past its whole step. At the
+1.35 GB/s it reports end to end those bytes are already the entire 95.24 ms step,
+and at the 2.3 GB/s its log shows during the pread wall they are 56 ms. So its
+reads are overlapped with its own compute to a degree ours are not: our
+`ggml-backend.cpp:2214` drain happens *before* the read starts, so every one of
+our 71.6 ms of reads is serial with our 44.0 ms of DSP drain.
+The two blocks that can close the gap are therefore, in this order:
+
+1. **read protocol**: O_DIRECT, 8-way, one `preadv` per expert straight into the
+   slot region, no host staging vector, no per-record CRC on the hot path, and
+   `moe_io_threads`/`moe_io_direct` defaults above zero. Our reader is serial
+   whenever the shard is buffered (`src/llama-moe-experts.cpp:513-514`), and its
+   defaults are 0 threads and no O_DIRECT (`src/llama-context.cpp:4639`), so
+   every read in P1's profile is a single buffered pread of 1.5 MiB.
+2. **per-step structure**: 90.9 ms of our 162.5 ms is not the read at all (44.0
+   drain, 35.7 CPU routing split, 12.4 enqueue and upload). The official's own
+   per-step accounting attributes essentially all of its `process()` to
+   `pread_wall`, so it does not carry 90 ms of structure. Getting there needs
+   either cheaper per-layer round trips or the device-side id mapping of
+   section 3.
+
+Neither of those is a per-layer arena, and item 1 is the prerequisite for the
+ping-pong-tail prefetch of section 5.1 anyway.
+
+### Where the first action now points
+
+The section 6 action (measure records and bytes per token on both engines) is
+done: it is the table above. The next action is a read-path prototype on a
+scratch branch, measured against the same counters:
+
+- switch the reader to `preadv` straight into the bank slot for the packed span,
+  drop the staging copy and the CRC from the hot path (CRC stays available behind
+  an env for integrity runs);
+- turn on O_DIRECT and 8 threads by default for this pack;
+- accept if bytes read and hit rate stay identical (they must: same residency)
+  while `read_records` time per step drops from 71.6 ms toward 46 ms or below;
+- then re-run the same `decode #N` comparison and decide whether the structure
+  work is still needed.
+
 ## 7. Open items and limits of this investigation
 
 1. **Byte accounting does not reconcile.** Our 126 MB/token at "81.0%" and the
    reference's 71 MB/token at "78.3%" imply 80 vs 45 records/token, which cannot
    both follow from the nominal hit rates. The two counters are defined
    differently. Nobody has run them side by side.
-2. **The arena byte figure does not reconcile with the tensor width.** The
-   reference's arena is created with `width = c + K` per layer
-   (`src/llama-moe-slot.cpp:10796`, `:2300`), so W=80 with K=8 is 88 slots
-   per layer = 3520 slots = about 5280 MiB at 1.5 MiB per slot, not the 4800 MiB
-   in the logs. The 4800 MiB figure is consistent with K=0. Worth confirming
-   which configuration produced the reported numbers.
+2. **The arena byte figure is resolved.** The arena is created with
+   `width = c + K` per layer (`src/llama-moe-slot.cpp:10796`, `:2300`), so the
+   4800 MiB in the logs is 3200 slots x 1.5 MiB with K=0, i.e. a prefetch-off
+   run. The official's own log confirms it in 6.1: `cache=80 + prefetch=0
+   slots/layer x 40 layers = 3200 slots (4800 MiB)`. With depth 8 the same
+   configuration is 3520 slots and about 5280 MiB.
 3. **I did not read all of `src/llama-moe-slot.cpp` (14204 lines).** I read the
    window arena creation (`:2192-2700`), `resolve_decode_window` (`:10740-10860`),
    the prefetch queue and its non-blocking consumption (`:1400-1780`), the install
