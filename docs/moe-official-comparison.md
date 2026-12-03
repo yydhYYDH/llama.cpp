@@ -151,6 +151,35 @@ same configuration reads 9.01. The short run does not reach a steady warm state
 and has too few tokens for its own timer, so it must not be used as any leg of a
 performance attribution. Every number above is N=64.
 
+## ABBA against window + prefetch
+
+The same protocol, with the official engine at `SPEC=0 WINDOW=80 PREFETCH=1
+REFRESH=1 N=64` (its script defaults `-ub 128 -c 2048`), 6 pairs:
+
+| pair | order | ours 3200 t/s | official window+prefetch t/s | Cached before | Cached after ours | Cached after official |
+|---|---|---|---|---|---|---|
+| 1 | ours, official | 6.78 | 13.02 | 4653 MiB | 4865 MiB | 3587 MiB |
+| 2 | official, ours | 5.74 | 12.80 | 4945 MiB | 4922 MiB | 3616 MiB |
+| 3 | ours, official | 6.16 | 13.38 | 4899 MiB | 4984 MiB | 3578 MiB |
+| 4 | official, ours | 5.27 | 12.97 | 4961 MiB | 4998 MiB | 3709 MiB |
+| 5 | ours, official | 5.46 | 13.13 | 4958 MiB | 4997 MiB | 3589 MiB |
+| 6 | official, ours | 5.28 | 12.63 | 4997 MiB | 5073 MiB | 3625 MiB |
+
+| engine | mean t/s | 95% CI |
+|---|---|---|
+| ours, shared 3200 | 5.78 | +/- 0.62 |
+| official, window + prefetch | 12.99 | +/- 0.27 |
+
+Paired difference: +7.21 t/s with a 95% CI of +/- 0.56. Per-pair ratio: 1.92,
+2.23, 2.17, 2.46, 2.40, 2.39; geometric mean 2.26 with a 95% CI of [2.05, 2.49].
+The earlier "2.5x" figure is at the top edge of that interval; the point estimate
+is 2.26x.
+
+A two-pair secondary block with the official engine at our batch shape
+(`-ub 1 -b 8 -c 512`, same window+prefetch) reads 13.47 and 13.48 t/s against
+ours 5.16 and 3.81; two pairs are too few for a CI, but they show the prefetch
+gain is not a batch shape artifact either.
+
 ## Consequence
 
 The remaining gap is not hit rate (our 3200 slot bank is at 81.0%, the official
