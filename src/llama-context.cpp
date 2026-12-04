@@ -4636,8 +4636,8 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.moe_slot_bank               =*/ 0,
-        /*.moe_io_threads              =*/ 0,
-        /*.moe_io_direct               =*/ false,
+        /*.moe_io_threads              =*/ 4,
+        /*.moe_io_direct               =*/ true,
     };
 
     return result;

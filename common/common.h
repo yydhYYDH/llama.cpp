@@ -621,8 +621,8 @@ struct common_params {
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
     std::string moe_experts_path;
     uint32_t moe_slot_bank = 0;
-    uint32_t moe_io_threads = 0; // 0 uses the library default
-    bool moe_io_direct = false;
+    uint32_t moe_io_threads = 4; // readers of one layer, they overlap only with moe_io_direct
+    bool moe_io_direct = true;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

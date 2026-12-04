@@ -477,9 +477,61 @@ static void check_evict_invariants(const fs::path & directory) {
     }
 }
 
+// The direct path reads the shard records into their slots, so the bank bytes come out
+// identical to the staged path while no upload call runs and the counters agree.
+static void check_direct_reads(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    auto * up   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(up,   "blk.0.ffn_up_exps.weight");
+#ifndef _WIN32
+    setenv("LLAMA_MOE_IO_CRC", "0", 1);
+#endif
+    llama_moe_tiled_bank bank(manifest, test_device(), 3);
+    auto * gate_bank = bank.get_experts(gate);
+    auto * up_bank   = bank.get_experts(up);
+    GGML_ASSERT(gate_bank && up_bank && gate_bank != up_bank);
+    auto * gate_bytes = static_cast<uint8_t *>(gate_bank->data);
+    auto * up_bytes   = static_cast<uint8_t *>(up_bank->data);
+
+    const size_t before = uploads;
+    const std::array<int32_t, 2> demand{3, 1};
+    std::array<int32_t, 2> out;
+    bank.begin_step();
+    bank.prepare(0, demand.data(), out.data(), demand.size());
+    // the bytes landed in the slots without a staged copy or an upload call
+    GGML_ASSERT(uploads == before);
+    for (size_t index = 0; index < demand.size(); ++index) {
+        GGML_ASSERT(gate_bytes[out[index] * slot_size(gate_bank)] == demand[index] * 5);
+        GGML_ASSERT(up_bytes[out[index] * slot_size(up_bank)] == demand[index] * 5 + 1);
+    }
+    GGML_ASSERT(bank.stats().misses == 2 && bank.stats().bytes_read == 2 * 3 * 4096);
+
+    // a step that asks for the same pairs finds them resident and reads nothing
+    bank.begin_step();
+    bank.prepare(0, demand.data(), out.data(), demand.size());
+    GGML_ASSERT(uploads == before && bank.stats().hits == 2 && bank.stats().bytes_read == 2 * 3 * 4096);
+
+    // the same expert ids of another layer are other bytes and must be read again
+    bank.prepare(1, demand.data(), out.data(), demand.size());
+    GGML_ASSERT(uploads == before && bank.stats().bytes_read == 4 * 3 * 4096);
+    for (size_t index = 0; index < demand.size(); ++index) {
+        GGML_ASSERT(gate_bytes[out[index] * slot_size(gate_bank)] == 40 + demand[index] * 5);
+        GGML_ASSERT(up_bytes[out[index] * slot_size(up_bank)] == 40 + demand[index] * 5 + 1);
+    }
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_IO_CRC");
+#endif
+}
+
 int main() {
 #ifndef _WIN32
     unsetenv("LLAMA_MOE_BANK_EVICT");
+    // the staged path keeps the upload counters and the injected upload failure the
+    // existing checks rely on, so they run with the checksum on
+    setenv("LLAMA_MOE_IO_CRC", "1", 1);
 #endif
     check_evict_policy();
     check_split_callback();
@@ -584,4 +636,8 @@ int main() {
     fixture residency_data;
     check_residency(residency_data.directory, false);
     check_residency(residency_data.directory, true);
+
+    // and the direct path must land the same bytes
+    fixture direct_data;
+    check_direct_reads(direct_data.directory);
 }

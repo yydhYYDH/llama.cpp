@@ -3077,7 +3077,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_MOE_SLOT_BANK"));
     add_opt(common_arg(
         {"--moe-io-threads"}, "N",
-        "threads that read the external Hexagon expert records of one layer (default: 1, serial; only overlaps with --moe-io-direct)",
+        "threads that read the external Hexagon expert records of one layer (default: 4; only overlaps with --moe-io-direct)",
         [](common_params & params, int value) {
             if (value <= 0) {
                 throw std::invalid_argument("external MoE IO thread count must be positive");
@@ -3087,11 +3087,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_IO_THREADS"));
     add_opt(common_arg(
         {"--moe-io-direct"},
-        "read the external Hexagon expert shards without the page cache; makes --moe-io-threads overlap the reads",
+        "read the external Hexagon expert shards without the page cache; on by default",
         [](common_params & params) {
             params.moe_io_direct = true;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MOE_IO_DIRECT"));
+    add_opt(common_arg(
+        {"--no-moe-io-direct"},
+        "read the external Hexagon expert shards through the page cache",
+        [](common_params & params) {
+            params.moe_io_direct = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_NO_MOE_IO_DIRECT"));
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"

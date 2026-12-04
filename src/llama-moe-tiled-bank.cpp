@@ -125,6 +125,33 @@ struct llama_moe_tiled_bank::impl {
             layers[entry.layer][entry.path].push_back(name);
         }
 
+        // the tensors of one layer grouped by shard, in the order the reader lays them out
+        for (const auto & [layer_id, paths] : layers) {
+            for (const auto & [path, names] : paths) {
+                shard_layout shard;
+                shard.reader_name = names.front();
+                std::vector<const binding *> parts;
+                for (const auto & name : names) {
+                    parts.push_back(&tensors.at(name));
+                }
+                std::sort(parts.begin(), parts.end(), [](const binding * a, const binding * b) {
+                    return a->offset < b->offset;
+                });
+                const auto spans = reader->shard_parts(shard.reader_name);
+                if (spans.size() != parts.size()) {
+                    throw std::runtime_error("external MoE shard layout disagrees with the manifest: " + path.string());
+                }
+                for (size_t index = 0; index < parts.size(); ++index) {
+                    if (spans[index].offset != parts[index]->offset || spans[index].size != parts[index]->size) {
+                        throw std::runtime_error("external MoE shard part disagrees with the manifest: " + path.string());
+                    }
+                    shard.names.push_back(parts[index]->entry.tensor_name);
+                }
+                shard.record_size = spans.back().offset + spans.back().size;
+                layout[layer_id].push_back(std::move(shard));
+            }
+        }
+
         // a resident slot serves every layer, so the record of an expert must sit at its own position
         int32_t n_layer = 0;
         for (const auto & [layer_id, paths] : layers) {
@@ -140,6 +167,12 @@ struct llama_moe_tiled_bank::impl {
             }
         }
         // the layer ids of the pack index the resident pairs
+        const char * LLAMA_MOE_IO_CRC = getenv("LLAMA_MOE_IO_CRC");
+        io_crc = LLAMA_MOE_IO_CRC ? (atoi(LLAMA_MOE_IO_CRC) != 0) : false;
+        if (io_crc) {
+            LLAMA_LOG_INFO("%s: expert reads verify the record checksum\n", __func__);
+        }
+
         const char * LLAMA_MOE_BANK_EVICT = getenv("LLAMA_MOE_BANK_EVICT");
         evict_name = LLAMA_MOE_BANK_EVICT ? LLAMA_MOE_BANK_EVICT : "lru";
         evict.init(n_slots, n_layer, n_expert, llama_moe_bank_policy_parse(evict_name));
@@ -161,6 +194,16 @@ struct llama_moe_tiled_bank::impl {
     llama_moe_tiled_selection selection;
     std::vector<std::vector<uint8_t>> records;
     size_t io_threads = 0;
+    // read the shard records into their slots instead of staging them on the host
+    bool io_crc = false;
+
+    // one shard of a layer, with its tensors in increasing file offset order
+    struct shard_layout {
+        std::string reader_name;             // any tensor of the shard, the reader keys the shard by it
+        std::vector<std::string> names;      // tensors of the shard, in part order
+        size_t record_size = 0;              // bytes of the whole shard record
+    };
+    std::unordered_map<int32_t, std::vector<shard_layout>> layout;
 
     // the record of every slot, one (layer, expert) pair per slot, and the victim order
     llama_moe_bank_evict evict;
@@ -282,9 +325,40 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         ++pimpl->stats.unchanged;
     }
 
-    // read every record of the layer before uploading, so the reads of one shard share one pass
+    // The shard bytes go straight into the target slots: one read per record part copies
+    // the pack once, where staging on the host would copy it two more times. A failed
+    // direct read falls back to the staged path once, for a host that cannot read into
+    // the device mapping.
+    if (!miss.empty() && !pimpl->io_crc) {
+        try {
+            const auto & shards = pimpl->layout.at(layer);
+            for (const auto & shard : shards) {
+                std::vector<std::vector<uint8_t *>> dest(miss.size());
+                for (size_t index = 0; index < miss.size(); ++index) {
+                    dest[index].resize(shard.names.size());
+                    for (size_t part = 0; part < shard.names.size(); ++part) {
+                        const auto & binding = pimpl->tensors.at(shard.names[part]);
+                        // the bank stride is the packed tiled size of the tensor, which is
+                        // not the raw ggml row stride of the bank tensor (nb[2])
+                        dest[index][part] = static_cast<uint8_t *>(binding.bank->data) +
+                                (size_t) target[index] * binding.size;
+                    }
+                }
+                pimpl->reader->read_records_into(shard.reader_name, miss, pimpl->io_threads, dest);
+                for (size_t index = 0; index < miss.size(); ++index) {
+                    pimpl->stats.bytes_read += shard.record_size;
+                }
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("%s: direct expert slot read failed (%s), staging on the host from now on\n",
+                    __func__, e.what());
+            pimpl->io_crc = true;
+        }
+    }
+
+    // staged path: read every record of the layer before uploading, so the reads of one shard share one pass
     for (const auto & [path, names] : found->second) {
-        if (miss.empty()) {
+        if (miss.empty() || !pimpl->io_crc) {
             continue;
         }
         pimpl->records.clear();
