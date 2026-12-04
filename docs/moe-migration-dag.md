@@ -134,6 +134,16 @@ and 46 `MUL_MAT_NX_SWIGLU` in one run on canoe, the last being a fork-only fusio
 
 So the fusion layer here is a superset for everything this migration touches.
 
+**H3 confirmed closed, second pass.** A three-way comparison of `htp-fusion.cpp`
+gives 25 functions in moe-exp, 36 here, 24 shared, and the only one moe-exp has
+alone is the slab fusion. This fork carries twelve the other does not. moe-exp
+also names four fusion tags this tree lacks, but none of them is registered in
+its own `htp_fusion_try_fuse()`: `HTP_FUSE_SORT_COPY` and `HTP_FUSE_SUM_CLAMP`
+have zero references anywhere in that tree, and the other two appear only in
+test comments. The binary-ops and sum-rows kernel additions in that PR are
+therefore kernels for fusions that were never wired up, which is why porting
+them would add dead code.
+
 **U1b closed: a split carries no compute to overlap with.** The supply hook is
 `callback_post_split` (`ggml-backend.cpp:2373`), which runs after the split's
 compute. The split that carries `ffn_moe_slots` is a CPU split
