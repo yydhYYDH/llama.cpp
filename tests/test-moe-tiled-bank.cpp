@@ -526,6 +526,62 @@ static void check_direct_reads(const fs::path & directory) {
 #endif
 }
 
+// A multi-row demand repeats experts across rows. Every position must still answer the
+// slot of its own expert, and two positions of the same expert must answer the same slot.
+// A single-row demand cannot see a mistake here, because there position i is expert i.
+static void check_multi_row(const fs::path & directory) {
+    llama_moe_experts manifest(directory.u8string().c_str());
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    auto * gate = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q3_K, 256, 32, 4);
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+#ifndef _WIN32
+    setenv("LLAMA_MOE_IO_CRC", "1", 1); // the staged path keeps the upload counters meaningful
+#endif
+    llama_moe_tiled_bank bank(manifest, test_device(), 4);
+    auto * bank_gate = bank.get_experts(gate);
+    GGML_ASSERT(bank_gate && bank_gate->ne[2] == 4);
+    auto * bytes = static_cast<uint8_t *>(bank_gate->data);
+
+    // seed the bank so that expert -> slot is not the identity: experts 2 and 3 first
+    {
+        const std::array<int32_t, 2> seed{2, 3};
+        std::array<int32_t, 2> out;
+        bank.begin_step();
+        bank.prepare(0, seed.data(), out.data(), seed.size());
+        GGML_ASSERT((out == std::array<int32_t, 2>({0, 1})));
+    }
+
+    // two identical rows of four experts, so every expert repeats once
+    const std::array<int32_t, 8> input{0, 1, 2, 3, 0, 1, 2, 3};
+    std::array<int32_t, 8> output;
+    bank.begin_step();
+    bank.prepare(0, input.data(), output.data(), input.size());
+    for (size_t index = 0; index < 4; ++index) {
+        GGML_ASSERT(output[index] >= 0 && output[index] < 4);
+        // the same expert in the second row must answer the same slot
+        GGML_ASSERT(output[index] == output[index + 4]);
+        for (size_t other = index + 1; other < 4; ++other) {
+            GGML_ASSERT(output[index] != output[other]);
+        }
+        // the slot really holds that expert's record: the fixture marks expert e with 5e+1
+        GGML_ASSERT(bytes[output[index] * slot_size(bank_gate)] == input[index] * 5); // gate family marker
+    }
+
+    // four rows with a reversed one, so position order cannot be mistaken for slot order
+    const std::array<int32_t, 16> rows{0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3, 3, 2, 1, 0};
+    std::array<int32_t, 16> row_out;
+    bank.begin_step();
+    bank.prepare(0, rows.data(), row_out.data(), rows.size());
+    for (size_t index = 0; index < 4; ++index) {
+        GGML_ASSERT(row_out[index] == row_out[8 + index]);
+        GGML_ASSERT(row_out[index] == row_out[3 - index + 4]); // the reversed row
+        GGML_ASSERT(row_out[index] >= 0 && row_out[index] < 4);
+    }
+#ifndef _WIN32
+    unsetenv("LLAMA_MOE_IO_CRC");
+#endif
+}
+
 int main() {
 #ifndef _WIN32
     unsetenv("LLAMA_MOE_BANK_EVICT");
@@ -640,4 +696,8 @@ int main() {
     // and the direct path must land the same bytes
     fixture direct_data;
     check_direct_reads(direct_data.directory);
+
+    // a multi-row demand must map every position, not only the unique experts
+    fixture multi_row_data;
+    check_multi_row(multi_row_data.directory);
 }

@@ -192,6 +192,10 @@ struct llama_moe_tiled_bank::impl {
     std::unordered_map<std::string, binding> tensors;
     std::unordered_map<int32_t, std::map<std::filesystem::path, std::vector<std::string>>> layers;
     llama_moe_tiled_selection selection;
+    // unique expert index -> bank slot of the open call. The selection keeps the
+    // position -> unique index map and this holds the slots, so a multi-row demand that
+    // asks one expert once per row still answers each row with that expert's slot.
+    std::vector<int32_t> uniq_slots;
     std::vector<std::vector<uint8_t>> records;
     size_t io_threads = 0;
     // read the shard records into their slots instead of staging them on the host
@@ -275,6 +279,7 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
 
     pimpl->selection.assign(input, count, pimpl->n_expert, pimpl->n_expert);
     const auto & uniq = pimpl->selection.experts;
+    pimpl->uniq_slots.assign(uniq.size(), -1);
 
     // supply runs for one layer right before that layer computes, and every upload waits for
     // the DSP to go idle, so only this layer's demand has to survive: a slot may be reused
@@ -306,7 +311,7 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         const int32_t slot = pimpl->evict.slot_of_pair(layer, expert);
         if (slot >= 0) {
             ++pimpl->stats.hits;
-            pimpl->selection.slots[index] = slot;
+            pimpl->uniq_slots[index] = slot;
             pimpl->evict.touch(slot, layer, expert);
             continue;
         }
@@ -319,7 +324,7 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         pimpl->reserved[fresh] = 1;
         miss.push_back(expert);
         target.push_back(fresh);
-        pimpl->selection.slots[index] = fresh;
+        pimpl->uniq_slots[index] = fresh;
     }
     if (miss.empty()) {
         ++pimpl->stats.unchanged;
@@ -385,5 +390,9 @@ void llama_moe_tiled_bank::prepare(int32_t layer, const int32_t * input, int32_t
         }
         pimpl->evict.install(slot, layer, miss[index]);
     }
-    std::copy(pimpl->selection.slots.begin(), pimpl->selection.slots.end(), output);
+    // translate every position of the demand, not only the unique experts: with several
+    // rows the same expert appears once per row, and every row reads its own slot
+    for (size_t index = 0; index < count; ++index) {
+        output[index] = pimpl->uniq_slots[(size_t) pimpl->selection.slots[index]];
+    }
 }
