@@ -356,47 +356,54 @@ regression. A failure that repeats on every attempt is real.
 
 ### Device health before a measurement
 
-A phone can be thermally capped while its skin temperature looks cool, and then
-every number is low by about 4x with identical bank counters. On canoe the
-symptom was one binary that read 104-114 ms/token, then 488/524/488 ms/token
-twenty minutes later while the skin sat at 32-33 C and loadavg was under 12.
-The cause was the vendor thermal engine: the `cdsp` cooling device was pinned at
-its maximum state, so the DSP clock was capped, and one CPU cluster was capped
-as well.
+The sensors are not a verdict. On canoe the vendor thermal engine can pin the
+`cdsp` cooling device at a high state while a session still runs at full speed,
+and a capped session can look identical on the sensors. The reliable check is a
+short fixed benchmark compared against a known value.
 
-Run this before any benchmark and do not measure while it reports a cap:
+Run this first, with the exact command and binary you are about to measure:
+
+```sh
+adb -s <serial> shell 'cd /data/local/tmp/w5 &&
+  LD_LIBRARY_PATH=bin GGML_HEXAGON_LIBHTP_DIR=lib GGML_HEXAGON_MBUF=8G \
+  ./bin/llama-cli -lv 4 --no-warmup -m <model> --moe-experts <pack> \
+    --moe-slot-bank 3200 --device HTP0 -ngl all -c 512 -ub 1 -b 8 -n 16 \
+    --temp 0 --seed 42 -p "Explain how rain forms in clear simple English." \
+    > /tmp/health.log 2>&1; grep -o "eval time =.*" /tmp/health.log | tail -1'
+```
+
+Known value on canoe: an `-n 16` run of the external MoE decode at the 3200 slot
+bank reads about 100 ms/token (`-n 64` is the same; the counters are hits 21902,
+misses 5138, bytes_read 8081375232). Treat the device as unusable when the same
+command is more than 20% off that value, whatever the sensors say. Re-run the
+baseline immediately before and after an A/B block so a drift is visible.
+
+The cooling states below are useful as a reference for what a capped state looks
+like and to tell the two failure modes apart, not as a pass/fail condition:
 
 ```sh
 adb -s <serial> shell '
   for c in 12 13 14 2 37 38 39 40; do
     printf "cd%s=%s/%s " $c $(cat /sys/class/thermal/cooling_device$c/cur_state 2>/dev/null) \
                                $(cat /sys/class/thermal/cooling_device$c/max_state 2>/dev/null)
-  done; echo
-  for c in 4 6; do
-    printf "cpu%s max=%s hwmax=%s\n" $c $(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq 2>/dev/null) \
-                                          $(cat /sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_max_freq 2>/dev/null)
-  done; echo "load=$(cut -d" " -f1 /proc/loadavg)"'
+  done; echo " load=$(cut -d" " -f1 /proc/loadavg)"'
 ```
 
-Reading it, in order of importance:
-
-| cooling device | type | healthy | what a cap does |
+| cooling device | type | observed values | meaning |
 |---|---|---|---|
-| `cooling_device38` | `cdsp` | `0/12` | DSP clock cap: the DSP wait per step goes 44 -> 136 ms |
-| `cooling_device37` | `cdsp_hw` | `0/1` | hard DSP thermal stop |
-| `cooling_device39`/`40` | `cdsp_sw_hvx`/`cdsp_sw_hmx` | `0/11`, `0/12` | software HVX/HMX throttle requests |
-| `cooling_device12`/`13` | `cpu-cluster0`/`cpu-cluster1` | `0/27`, `0/28` | CPU caps: host-side work (routing, thread wake) slows down with them |
-| `cooling_device14`, `2` | `ddr-cdev`, `ufs` | `0/1`, `0/2` | memory and storage caps |
+| `cooling_device38` | `cdsp` | 0-5 / 12 on a healthy session; 12/12 on a capped one | DSP clock cap: DSP wait per step went 44 -> 136 ms when it sat at 12/12 |
+| `cooling_device37` | `cdsp_hw` | 0 / 1 | hard DSP thermal stop |
+| `cooling_device39`/`40` | `cdsp_sw_hvx`/`cdsp_sw_hmx` | 0/11, 0/12 | software HVX/HMX throttle requests |
+| `cooling_device12`/`13` | `cpu-cluster0`/`cpu-cluster1` | 0/27, 0-10 / 28 | CPU caps; host-side work slows with them |
+| `cooling_device14`, `2` | `ddr-cdev`, `ufs` | 0/1, 0/2 | memory and storage caps |
 
-`scaling_max_freq` below `cpuinfo_max_freq` is the same cap seen from the CPU
-side; it moves at runtime, so read it at the same time as the cooling states.
-The device can look idle (800% cpu, 748% idle) and still be capped: the caps are
-applied by `thermal-engine-v2`, not by load, and `dumpsys thermalservice` can
-report `mStatus=0` for every zone while the vendor state is throttled.
+The 12/12 example is recorded because it did slow a session: with `cdsp` at
+12/12 and `cpu-cluster1` at 10/28 the same binary read 488 ms/token at 32 C skin
+temperature, with identical bank counters. A non-zero `cdsp` alone is not that
+case; the baseline is.
 
-Recovery: the caps are history based and do not decay quickly while the phone
-sits idle (the `cdsp` state stayed at `12/12` for minutes on a cool phone). A
-reboot clears them; verify with the command above before trusting a run.
+Recovery from a real cap is a reboot: the caps are history based and did not
+decay over minutes on an idle, cool phone.
 
 ### Reading the external MoE bank counters
 
