@@ -120,3 +120,48 @@ current protocol, or the reference at 1280 slots with window on and off). If the
 2.26x is capacity, the port's expected decode gain is ~5% and its real value is
 first-token latency and prefill, and the priority should be re-set by the Lead
 before ~1000 lines are written.
+
+## Check results, taken before the port
+
+All runs at the same latched cap (`cpu0=2745600`, `cpu6=2668800`, `cdsp 0/12`),
+`N=64`, `GGML_HEXAGON_MBUF=8G`, 18 s between runs, same pack.
+
+### Our shared bank capacity curve (our binary, `-c 512 -ub 1 -b 8`)
+
+| bank slots | t/s | hit rate |
+|---|---|---|
+| 256 | 3.97 / 3.94 | 0 / 27040 miss, hits 0 |
+| 1280 | 5.45 / 6.56 | 16411 / 10629, 60.7% |
+| 3200 | 9.64 / 9.38 | 21902 / 5138, 81% |
+
+256 -> 3200 is 2.4x on capacity alone, which already reproduces the reference's
+2.26x (4.65 -> 10.5) without any layout change.
+
+### Equal capacity on the reference engine (official protocol, window vs its shared bank)
+
+| configuration | slots | t/s |
+|---|---|---|
+| `WINDOW=0 BANK=1280` | 1280 shared | 4.8 / 4.6 |
+| `WINDOW=24 DEPTH=8 PREFETCH=0` | 1280 window (32/layer) | 6.0 / 6.1 |
+| `WINDOW=72 DEPTH=8 PREFETCH=0` | 3200 window (80/layer) | 8.7 / 8.9 |
+
+So inside the reference, the layout is worth 1.29x at 1280 slots (4.7 -> 6.05),
+and the rest of the 2.26x is capacity: 1280 -> 3200 window is 6.05 -> 8.8.
+
+### Our shared bank against the reference window at matched cap and slots
+
+| engine | slots | t/s |
+|---|---|---|
+| ours, shared bank | 3200 | 9.72 / 9.56 |
+| reference, per-layer window `W=72 D=8 PREFETCH=0` | 3200 | 8.7 / 8.9 |
+
+At the same cap and the same total slots our shared bank is about 9% faster than
+the reference's per-layer window, and at 1280 our shared bank (6.0) already
+matches the reference's window (6.05) while beating its shared bank (4.7).
+
+Conclusion: the 2.26x was capacity, the layout is 1.29x inside the reference at
+1280 slots, and our read protocol already captures that 1.29x in the shared
+bank. Porting the layout for decode throughput would be neutral to negative at
+3200 slots. The remaining honest value of the window layout is first-token
+latency (prefill/decode physical separation lets warming run before the prefill)
+and per-layer widths, not decode t/s.
