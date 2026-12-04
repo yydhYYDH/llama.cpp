@@ -480,6 +480,9 @@ endif()
 if (GGML_HEXAGON AND GGML_BACKEND_DL AND NOT LLAMA_USE_SYSTEM_GGML)
     # Run manually with the matching Hexagon module and a connected HTP device.
     llama_build(test-hexagon-expert-upload.cpp LINK ggml)
+    # Compares the device MUL_MAT_ID result against a host reference over the batch
+    # widths the external expert bank feeds it.
+    llama_build(test-hexagon-mm-id.cpp LINK ggml)
 endif()
 
 # Host-only tests of the per-layer slot window: no backend, no llama link.
