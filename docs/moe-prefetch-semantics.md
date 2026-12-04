@@ -218,3 +218,41 @@ variant is to arm the job for `layer + 2` at the *start of the next* supply call
 the end of this one: the scheduler drains the DSP before every CPU routing split, so an
 arm issued at the next call cannot overwrite a bank the DSP is still reading. The cost
 is one layer of lead time, which the horizon-2 scheme has to spare.
+
+## Correction: the reference has no shared-bank decode mode
+
+An earlier block reported the reference prefetching 1.38x with `WINDOW=0`,
+described as shared-bank mode, and that reading was used to cancel a per-layer
+window build. The claim is withdrawn. The reference's own startup log from those
+runs shows the arena was still built per layer:
+
+```
+decode-cache: 预读与缓存共用一个 LRU 窗口（窗口 72 slot，K=0）
+decode-cache: on cache=72 + prefetch=0 slots/layer x 40 layers = 2880 slots
+decode-cache: 窗口 80 slot，K=8
+decode-cache: on cache=72 + prefetch=8 slots/layer x 40 layers = 2880 slots
+```
+
+`resolve_decode_window` does not read the runtime environment for the width. It
+takes `model.moe_decode_window()`, which is fixed at model load and treats 0 as
+auto, meaning the maximum. So `LLAMA_MOE_DECODE_WINDOW=0` still produced a
+per-layer arena with 72 cache slots per layer. The two arms named WINDOW=0 were
+the same two configurations as the WINDOW=72 arms, run twice, and the agreement
+between them (10.17 against 10.10, 14.07 against 14.10) is noise.
+
+Two consequences.
+
+`BANK` is the prefill bank. Decode uses a separate per-layer arena of
+`cache + prefetch` slots per layer, 2880 to 3200 in total, and `park_window`
+keeps the prefill bank resident. The reference has no mode where decode runs out
+of the shared bank at all. So its 79% hit rate at `BANK=256` comes from that
+arena, not from 256 slots. A 256 slot shared bank here gives 0% hits because that
+is 6.4 slots per layer across 40 layers; that is arithmetic, not a defect, and it
+is not comparable to the reference's 256. Capacity comparisons against the
+reference must be stated as slots per layer, never as one shared slot count.
+
+The prefetch ablation also has to hold arena width constant, because enabling
+prefetch widens the arena from 72 to 80 slots per layer. The clean pair is
+`WINDOW=80 PREFETCH=0` against `WINDOW=72 DEPTH=8 PREFETCH=1`, both 80 slots per
+layer and both 4800 MiB. Until that runs, the 1.40x cannot be attributed to
+prefetch rather than to the extra eight slots.
